@@ -166,9 +166,6 @@ def test_is_configured():
     assert launcher.is_configured({"EPIC_EMAIL": "a", "EPIC_PASSWORD": "b", "GEMINI_API_KEY": "c"})
 
 
-# ---------------------------------------------------------------- browser
-
-
 def test_browser_already_present_skips_fetch():
     calls = []
     assert launcher.ensure_browser(check=lambda: True, runner=lambda cmd: calls.append(cmd) or 0)
@@ -196,8 +193,6 @@ def test_browser_fetch_failure():
 def test_browser_fetch_command_uses_pinned_flag():
     assert launcher.browser_fetch_command()[-2:] == [str(launcher.DEPLOY), "--fetch-browser"]
 
-
-# ---------------------------------------------------------------- autostart
 
 JOB = autostart.Job(
     python=P("/home/u/my data/venv/bin/python"),

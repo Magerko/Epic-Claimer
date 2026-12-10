@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Epic-Claimer launcher for Linux and macOS. Russian text lives in app/launcher.py.
 UV_VERSION="0.13.14"  # uv version to install when it is missing; keep in sync with docker/Dockerfile
 UV_BIN_DIR="$HOME/.local/bin"  # the installer is told to put uv exactly here, whatever XDG_* say
 cd -- "$(dirname -- "$0")" || { echo "Не удаётся открыть папку программы"; exit 1; }

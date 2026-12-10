@@ -52,7 +52,7 @@ VERIFY_ATTEMPTS_AFTER_SUCCESS = 3
 VERIFY_RETRY_DELAY = 5.0
 POLL_INTERVAL = 1.0
 
-# Taken from vogler/free-games-claimer: the store sets this cookie once the age gate is passed.
+# Copied from vogler/free-games-claimer: the store sets this cookie once the age gate is passed.
 AGE_GATE_COOKIE = {
     "name": "HasAcceptedAgeGates",
     "value": "USK:9007199254740991,general:18,EPIC SUGGESTED RATING:18",
@@ -104,11 +104,6 @@ AGE_GATE_SETTLE_MS = 3000
 SEL_FREE_NOW_CARD = 'a:has(span:text-is("Free Now"))'
 
 _SLUG_RE = re.compile(r"[\w.~-]+(?:/[\w.~-]+)*")
-
-
-# ---------------------------------------------------------------------------
-# Promotions (no browser)
-# ---------------------------------------------------------------------------
 
 
 def _parse_ts(value: Any) -> datetime | None:
@@ -305,11 +300,6 @@ def _dedupe(promotions: Iterable[PromotionGame]) -> list[PromotionGame]:
     return unique
 
 
-# ---------------------------------------------------------------------------
-# Purchase button
-# ---------------------------------------------------------------------------
-
-
 class CtaState(str, Enum):
     GET = "get"
     OWNED = "owned"
@@ -350,11 +340,6 @@ _CTA_SKIP_DETAILS = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Browser flow
-# ---------------------------------------------------------------------------
-
-
 class _Checkout(NamedTuple):
     status: ClaimStatus | None
     detail: str = ""
@@ -365,10 +350,6 @@ def _captcha_config():
     # AgentV retries a failed challenge recursively with no upper bound; I bound it myself.
     return settings.model_copy(update={"RETRY_ON_FAILURE": False})
 
-
-# ---------------------------------------------------------------------------
-# Diagnostics: what may be written to disk
-# ---------------------------------------------------------------------------
 
 DEBUG_SNAPSHOTS_ENV = "DEBUG_SNAPSHOTS"
 MAX_PENDING_SNAPSHOTS = 10
@@ -442,7 +423,7 @@ class _Snapshot(NamedTuple):
 
 def _drain_solver(agent: Any) -> int:
     """Drop what AgentV queued before the order: the invisible hCaptcha already runs on "Get",
-    and a leftover pass would make wait_for_challenge() report success without solving."""
+    and a leftover pass would make wait_for_challenge() report success unsolved."""
     dropped = 0
     for name in ("_captcha_response_queue", "_captcha_payload_queue"):
         queue = getattr(agent, name, None)
@@ -483,8 +464,6 @@ class EpicAgent:
                 "(account name, e-mail, purchase tokens) - do not share them, turn it off after use"
             )
 
-    # -- public ----------------------------------------------------------------
-
     async def collect_epic_games(self) -> list[ClaimResult]:
         await self._ensure_logged_in()
 
@@ -518,8 +497,6 @@ class EpicAgent:
             logger.info(f"{result.status.value}: {result.title} {result.detail}".rstrip())
             results.append(result)
         return results
-
-    # -- session and discovery -------------------------------------------------
 
     async def _ensure_logged_in(self):
         await self.page.goto(URL_CLAIM, wait_until="domcontentloaded")
@@ -568,8 +545,6 @@ class EpicAgent:
         except Exception as err:
             logger.warning(f"Failed to read the free-games page: {err!r}")
             return []
-
-    # -- one game --------------------------------------------------------------
 
     async def _claim_one(self, promo: PromotionGame) -> ClaimResult:
         self._trace = []
@@ -726,14 +701,11 @@ class EpicAgent:
                 return True
         return False
 
-    # -- checkout --------------------------------------------------------------
-
     async def _purchase(self, cta: Locator, slug: str) -> _Checkout:
         page = self.page
         agent: AgentV | None = None
         try:
-            # The agent must listen to network responses before the order is placed,
-            # otherwise it misses the getcaptcha payload.
+            # I create the agent before the order: it must see the getcaptcha response.
             agent = AgentV(page=page, agent_config=_captcha_config())
         except Exception as err:
             logger.warning(f"Captcha solver unavailable: {err!r}")
@@ -945,8 +917,6 @@ class EpicAgent:
             return True
         return False
 
-    # -- diagnostics -----------------------------------------------------------
-
     def _step(self, message: str):
         stamp = datetime.now().strftime("%H:%M:%S")
         self._trace.append(f"{stamp} {message}")
@@ -970,10 +940,10 @@ class EpicAgent:
             await self._dump(slug, tag)
 
     async def _dump(self, slug: str, tag: str):
-        """Take a snapshot of the page and its frames.
+        """Snapshot the page and its frames.
 
-        By default it is sanitized and held in memory: it reaches the disk only if the game ends
-        FAILED. With DEBUG_SNAPSHOTS on, the raw snapshot is written right away.
+        Sanitized and kept in memory, written only if the game ends FAILED; with
+        DEBUG_SNAPSHOTS the raw snapshot goes to disk at once.
         """
         raw = self._debug_snapshots
         snapshot = await self._capture(slug, tag, raw=raw)

@@ -193,9 +193,6 @@ def test_certificate_failure_message():
     assert "сертификат" in str(err)
 
 
-# ---------------------------------------------------------------- IMAP with a fake server
-
-
 def build_letter(sender: str, subject: str, body: str, when: datetime) -> bytes:
     msg = MIMEMultipart("alternative")
     msg["From"] = sender

@@ -1,8 +1,4 @@
-"""Run Epic-Claimer on a schedule without admin rights: Task Scheduler, systemd/cron, launchd.
-
-Everything that builds text or arguments is a pure function so it can be tested on any OS;
-only enable/disable/status touch the system.
-"""
+"""Schedule Epic-Claimer without admin rights: Task Scheduler, systemd/cron, launchd."""
 
 from __future__ import annotations
 
@@ -26,15 +22,15 @@ CRON_MARK = "# epic-claimer"
 
 
 class AutostartError(Exception):
-    """A problem explained in plain Russian."""
+    """The message is Russian and shown to the user as is."""
 
 
 @dataclass(frozen=True)
 class Job:
-    python: Path  # the venv interpreter that runs the launcher
-    script: Path  # app/launcher.py
-    home: Path  # EPIC_CLAIMER_HOME
-    workdir: Path  # project root
+    python: Path
+    script: Path
+    home: Path
+    workdir: Path
 
     def argv(self) -> list[str]:
         return [str(self.python), str(self.script), "--home", str(self.home), "run", "--quiet"]
@@ -42,9 +38,6 @@ class Job:
 
 def task_name() -> str:
     return os.environ.get("EPIC_CLAIMER_TASK_NAME") or DEFAULT_TASK_NAME
-
-
-# ---------------------------------------------------------------- time
 
 
 def local_times(
@@ -73,8 +66,6 @@ def next_run(times, now: datetime) -> datetime:
             candidates.append(base.replace(hour=hour, minute=minute, second=0, microsecond=0))
     return min(c for c in candidates if c > now)
 
-
-# ---------------------------------------------------------------- Windows
 
 WINDOWS_REGISTER_PS = r"""
 $ErrorActionPreference = 'Stop'
@@ -121,7 +112,7 @@ $i = $t | Get-ScheduledTaskInfo
 
 
 def powershell_command(script: str) -> list[str]:
-    """-EncodedCommand keeps the script immune to quoting and console code pages."""
+    """I use -EncodedCommand so quoting and console code pages cannot mangle the script."""
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     return [
         "powershell.exe",
@@ -135,13 +126,13 @@ def powershell_command(script: str) -> list[str]:
 
 
 def windows_gui_python(python: Path) -> Path:
-    """pythonw.exe has no console window, which is what a hidden scheduled run needs."""
+    """pythonw.exe has no console window, which a hidden scheduled run needs."""
     candidate = python.with_name("pythonw.exe")
     return candidate if candidate.is_file() else python
 
 
 def windows_env(job: Job, times, name: str | None = None) -> dict[str, str]:
-    # Values travel through the environment so Cyrillic paths never touch a command line.
+    # I pass values through the environment so Cyrillic paths never touch a command line.
     return {
         "EC_TASK": name or task_name(),
         "EC_EXE": str(windows_gui_python(job.python)),
@@ -149,9 +140,6 @@ def windows_env(job: Job, times, name: str | None = None) -> dict[str, str]:
         "EC_WORKDIR": str(job.workdir),
         "EC_TIMES": ",".join(fmt_times(times)),
     }
-
-
-# ---------------------------------------------------------------- Linux
 
 
 def _systemd_quote(arg: str) -> str:
@@ -176,7 +164,7 @@ def systemd_service_text(job: Job) -> str:
 
 
 def systemd_timer_text(utc_times=UTC_TIMES) -> str:
-    # systemd understands the "UTC" suffix itself, so no DST drift and no conversion needed.
+    # systemd understands the "UTC" suffix itself, so there is no DST drift.
     lines = "".join(f"OnCalendar=*-*-* {h:02d}:{m:02d}:00 UTC\n" for h, m in utc_times)
     return (
         "[Unit]\n"
@@ -212,9 +200,6 @@ def systemd_dir() -> Path:
     return Path(base) / "systemd" / "user"
 
 
-# ---------------------------------------------------------------- macOS
-
-
 def launchd_plist(job: Job, times, log: Path) -> bytes:
     data = {
         "Label": LAUNCHD_LABEL,
@@ -231,9 +216,6 @@ def launchd_plist(job: Job, times, log: Path) -> bytes:
 
 def launchd_path() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
-
-
-# ---------------------------------------------------------------- execution
 
 
 def _run(cmd, env=None, input_text=None) -> subprocess.CompletedProcess:

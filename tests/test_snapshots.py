@@ -74,9 +74,6 @@ def written(folder: Path) -> list[Path]:
     return sorted(folder.glob("*")) if folder.exists() else []
 
 
-# --- sanitizer ------------------------------------------------------------------------
-
-
 def test_sanitize_removes_scripts_state_values_and_identity(sample):
     clean = svc.sanitize_html(sample, names=["PirateCaptain42"])
     for secret in SECRETS:
@@ -111,9 +108,6 @@ def test_sanitize_masks_registered_secrets(monkeypatch):
 def test_flag_values(monkeypatch, value, expected):
     monkeypatch.setenv(svc.DEBUG_SNAPSHOTS_ENV, value)
     assert svc.debug_snapshots_enabled() is expected
-
-
-# --- default mode -----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("status", [ClaimStatus.CLAIMED, ClaimStatus.OWNED, ClaimStatus.SKIPPED])
@@ -166,9 +160,6 @@ def test_pending_snapshots_are_capped(claim_dir, sample):
     asyncio.run(flow())
     assert len(agent._pending) == svc.MAX_PENDING_SNAPSHOTS
     assert agent._pending[0].name.startswith("game-step0-")
-
-
-# --- DEBUG_SNAPSHOTS=true ----------------------------------------------------------------
 
 
 def test_flag_writes_raw_snapshots_immediately_with_warning(claim_dir, sample, monkeypatch):

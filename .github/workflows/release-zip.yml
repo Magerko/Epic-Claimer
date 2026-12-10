@@ -1,7 +1,7 @@
 name: Release archive
 
-# Attaches Epic-Claimer.zip to every published release, so the README can link
-# to /releases/latest/download/Epic-Claimer.zip and GitHub counts the downloads.
+# Attaches Epic-Claimer.zip to every release so the README can link to
+# /releases/latest/download/Epic-Claimer.zip.
 
 on:
   release:

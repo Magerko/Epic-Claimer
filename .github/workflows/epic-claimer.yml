@@ -1,28 +1,23 @@
-# Epic-Claimer: забирает бесплатные игры Epic Games Store по расписанию.
-#
-# Работает только в ПРИВАТНОМ репозитории: в публичном задание пропускается.
-# Код программы каждый раз скачивается из публичного репозитория Magerko/Epic-Claimer
-# (последний релиз; закрепить версию можно переменной репозитория EPIC_CLAIMER_REF).
-# Вход в Epic сохраняется между запусками в ветке data-persistence
-# одним зашифрованным файлом.
+# Claims the free Epic Games Store games on a schedule. It only runs in a PRIVATE repository:
+# the job is skipped in a public one. The program code is fetched from the public
+# Magerko/Epic-Claimer repository on every run (latest release, or pin it with the
+# EPIC_CLAIMER_REF repository variable).
 
 name: Epic-Claimer
 
 on:
-  # Кнопка «Run workflow» на вкладке Actions.
   workflow_dispatch:
 
-  # Время в UTC. Epic меняет раздачу в 16:00 UTC (летом в 15:00 UTC).
-  # Чтобы отключить расписание, удалите или закомментируйте две строки с cron.
+  # UTC. Epic rotates the free games at 16:00 UTC (15:00 UTC in summer).
   schedule:
-    - cron: "23 16 * * *"  # основной запуск, вскоре после смены раздачи
-    - cron: "23 4 * * *"   # запасной запуск через 12 часов
+    - cron: "23 16 * * *"  # main run, shortly after the rotation
+    - cron: "23 4 * * *"   # backup run 12 hours later
 
-# По умолчанию токен только читает; право записи выдаётся одному заданию ниже.
+# The token is read-only by default; only the save-state job below gets write access.
 permissions:
   contents: read
 
-# Ручной и плановый запуски не идут одновременно: второй ждёт окончания первого.
+# A manual and a scheduled run never overlap: the second waits for the first.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -86,9 +81,7 @@ jobs:
         working-directory: ${{ env.SRC_DIR }}
         run: uv sync --locked --no-dev
 
-      # Только при ручном запуске: понятный список, что настроено, а что нет
-      # (Gemini, почта, Telegram — сюда придёт тестовое сообщение).
-      # Ошибка проверки не останавливает запуск: итог покажет следующий шаг.
+      # Manual runs only. A failed check must not stop the run: the claim step reports the outcome.
       - name: Проверить настройки
         if: ${{ github.event_name == 'workflow_dispatch' }}
         continue-on-error: true
@@ -106,10 +99,8 @@ jobs:
           MAIL_IMAP_HOST: ${{ secrets.MAIL_IMAP_HOST }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          # Запись видео включается переменной репозитория RECORD_VIDEO=true (вкладка Variables).
           RECORD_VIDEO: ${{ vars.RECORD_VIDEO }}
           ENABLE_APSCHEDULER: "false"
-          # Окружение уже собрано командой uv sync; повторно не синхронизировать.
           UV_NO_SYNC: "1"
         run: uv run app/deploy.py --check
 
@@ -120,9 +111,8 @@ jobs:
             sudo apt-get install -y -qq --no-install-recommends xvfb
           fi
 
-      # Браузер Camoufox весит больше гигабайта, поэтому хранится в кэше Actions.
-      # Кэш привязан к проверенной сборке из файла camoufox-browser.txt;
-      # если версия не закреплена, кэш обновляется раз в месяц.
+      # The Camoufox browser is over 1 GB, so I keep it in the Actions cache, keyed by the
+      # build pinned in camoufox-browser.txt (refreshed monthly when nothing is pinned).
       - name: Ключ кэша браузера
         id: browser-key
         working-directory: ${{ env.SRC_DIR }}
@@ -172,10 +162,9 @@ jobs:
             ${{ env.SRC_DIR }}/.venv/lib/python3*/site-packages/camoufox/GeoLite2-City.mmdb
           key: ${{ steps.browser-key.outputs.key }}
 
-      # Профиль браузера с входом в Epic хранится в ветке data-persistence
-      # в файле, зашифрованном ключом из ваших секретов. Если ветки нет или
-      # файл не расшифровался (сменили пароль или ключ Gemini), вход
-      # выполняется заново: это не ошибка.
+      # The browser profile with the Epic session lives in the data-persistence branch as one
+      # file encrypted with a key derived from the secrets. A missing branch or a file that does
+      # not decrypt (password or Gemini key changed) just means a fresh sign-in, not an error.
       - name: Восстановить сохранённый вход
         env:
           GH_TOKEN: ${{ github.token }}
@@ -183,7 +172,7 @@ jobs:
           EPIC_ACCOUNTS: ${{ secrets.EPIC_ACCOUNTS }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          # Любая ошибка здесь означает новый вход, а не сбой: коды возврата проверяются вручную.
+          # Any failure here means a fresh sign-in, not a broken run, so I check exit codes by hand.
           set +e -uo pipefail
           volumes="$GITHUB_WORKSPACE/$SRC_DIR/app/volumes"
           work="$RUNNER_TEMP/state-in"
@@ -201,7 +190,7 @@ jobs:
 
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           echo "::add-mask::$auth"
-          # Токен передаётся только в эти вызовы git и не записывается на диск.
+          # The token goes only to these git calls and never touches the disk.
           git_auth() {
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git "$@"
@@ -243,7 +232,7 @@ jobs:
               cold "Не удалось распаковать сохранённый вход."
             fi
           elif git -C "$work/repo" cat-file -e FETCH_HEAD:app/volumes/user_data 2>/dev/null; then
-            # Прежняя версия workflow хранила app/volumes в ветке обычными файлами.
+            # Legacy format: an older workflow stored app/volumes in the branch as plain files.
             rm -rf "$volumes/user_data"
             git -C "$work/repo" archive FETCH_HEAD app/volumes/user_data \
               | tar -x -C "$work" --no-same-owner
@@ -256,8 +245,6 @@ jobs:
           rm -rf "$work"
           echo "Сохранённый вход восстановлен, профилей: $(find "$volumes/user_data" -mindepth 1 -maxdepth 1 -type d | wc -l)"
 
-      # Красный статус этого шага означает, что игры забрать не удалось:
-      # подробности в логе шага и в итогах запуска (Summary).
       - name: Забрать бесплатные игры
         id: run
         timeout-minutes: 20
@@ -267,8 +254,7 @@ jobs:
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
             uv run app/deploy.py --once
 
-      # Сохраняется только профиль браузера, без кэшей, телеметрии и блокировок.
-      # Ошибка здесь не меняет результат шага выше, но видна в итогах запуска.
+      # Only the browser profile is saved: no caches, telemetry or lock files.
       - name: Упаковать вход для следующего запуска
         id: pack
         if: ${{ !cancelled() && (steps.run.outcome == 'success' || steps.run.outcome == 'failure') }}
@@ -338,8 +324,8 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  # Отдельное задание с правом записи: скачанный код здесь не запускается,
-  # поэтому у него нет доступа к токену, который может менять репозиторий.
+  # A separate job holds the write permission: the downloaded code never runs here,
+  # so it cannot reach a token that can modify the repository.
   save-state:
     name: Сохранить вход для следующего запуска
     needs: claim
@@ -356,7 +342,7 @@ jobs:
           name: state
           path: ${{ runner.temp }}/state
 
-      # В ветке всегда ровно один коммит: история перезаписывается.
+      # The branch always holds exactly one commit: I overwrite the history.
       - name: Записать в ветку data-persistence
         env:
           GH_TOKEN: ${{ github.token }}

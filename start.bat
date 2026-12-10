@@ -1,5 +1,6 @@
 @echo off
-rem Epic-Claimer launcher for Windows. ASCII only on purpose: all Russian text lives in app\launcher.py.
+rem I keep this file ASCII only: cmd reads it in the OEM code page and garbles anything else,
+rem so all Russian text lives in app\launcher.py.
 setlocal EnableExtensions
 rem uv version to install when it is missing; keep in sync with docker/Dockerfile.
 set "UV_VERSION=0.13.14"

@@ -50,7 +50,7 @@ class RunReport:
     accounts: List[AccountReport] = field(default_factory=list)
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     finished_at: datetime | None = None
-    notes: List[str] = field(default_factory=list)  # run-wide warnings, one line each
+    notes: List[str] = field(default_factory=list)
 
     @property
     def exit_code(self) -> int:

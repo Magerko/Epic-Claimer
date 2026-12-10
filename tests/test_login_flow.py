@@ -57,7 +57,6 @@ class FakeEpic:
         self.actions = []
         self.listeners = []
 
-    # -- what the flow does
     def submit(self, form):
         self.actions.append(form)
         nxt = "password" if form == "email" else "done"
@@ -110,7 +109,6 @@ class FakeEpic:
         self.url, self.form, self.banner, self.dead = LOGIN, "email", None, False
         self.captcha_shown, self.captcha_at = False, set(self.captcha_first)
 
-    # -- Playwright surface the code touches outside the patched helpers
     def remove_listener(self, event, handler):
         self.listeners.append((event, handler))
 

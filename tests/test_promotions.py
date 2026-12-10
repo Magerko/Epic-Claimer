@@ -63,9 +63,6 @@ def run_get(handler, now=NOW):
     return asyncio.run(svc.get_promotions(transport=httpx.MockTransport(handler), now=now))
 
 
-# --- real API payload from 2026-12-10 -------------------------------------------------
-
-
 def test_fixture_yields_only_skull_and_bones(payload):
     games = svc.parse_promotions(payload, NOW)
     assert [(g.title, g.url) for g in games] == [("Skull and Bones Deluxe Edition", SKULL_URL)]
@@ -94,9 +91,6 @@ def test_get_promotions_over_mock_http(payload):
     assert [g.url for g in games] == [SKULL_URL]
     assert seen[0].url.params.get("locale") == "en-US"
     assert "local" not in seen[0].url.params
-
-
-# --- date window ----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -145,9 +139,6 @@ def test_upcoming_offers_ignored():
 @pytest.mark.parametrize("promotions", [None, "x", {"promotionalOffers": None}, {}])
 def test_missing_promotions(promotions):
     assert not svc.is_free_now(element("G", promotions=promotions), NOW)
-
-
-# --- product URL ----------------------------------------------------------------------
 
 
 def test_slug_priority_offer_mappings_first():
@@ -215,9 +206,6 @@ def test_alternate_product_url():
     assert svc.alternate_product_url(p) == b
     assert svc.alternate_product_url(b) == p
     assert svc.alternate_product_url("https://store.epicgames.com/en-US/free-games") is None
-
-
-# --- broken payloads and network ------------------------------------------------------
 
 
 @pytest.mark.parametrize("data", [None, [], {}, {"data": None}, {"data": {"Catalog": {}}}, "x"])
@@ -308,9 +296,6 @@ def test_fixture_not_mutated(payload):
     assert payload == before
 
 
-# --- purchase button --------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "text, state",
     [
@@ -336,9 +321,6 @@ def test_fixture_not_mutated(payload):
 )
 def test_classify_cta(text, state):
     assert classify_cta(text) is state
-
-
-# --- free-games page fallback -----------------------------------------------------------
 
 
 def test_title_from_card():

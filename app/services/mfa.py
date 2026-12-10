@@ -29,7 +29,7 @@ TOTP_MIN_REMAINING = 3
 MAIL_POLL_INTERVAL = 5
 MAIL_WAIT_TIMEOUT = 120
 IMAP_TIMEOUT = 20
-# Mail server clock vs. my clock: accept letters dated slightly before the form was sent.
+# I accept letters dated slightly before the form was sent: the mail server's clock may differ.
 MAIL_CLOCK_SKEW = timedelta(seconds=30)
 
 SENDER_DOMAIN = "epicgames.com"
@@ -37,9 +37,6 @@ SENDER_DOMAIN = "epicgames.com"
 
 class MfaError(Exception):
     """A second-factor problem with a user-facing Russian message."""
-
-
-# ---------------------------------------------------------------- TOTP
 
 
 def is_valid_totp_secret(secret: str | None) -> bool:
@@ -75,8 +72,6 @@ async def fresh_totp_code(secret: str) -> str:
     return totp_code(secret)
 
 
-# ---------------------------------------------------------------- e-mail parsing
-
 _CODE_RE = re.compile(r"(?<![\w#/.\-+])(\d{6})(?![\w%])")
 _SPLIT_CODE_RE = re.compile(r"(?<![\w#/.\-+])(\d{3})[ \-](\d{3})(?![\w%]|[ \-]\d)")
 _KEYWORDS = re.compile(
@@ -103,8 +98,8 @@ def _looks_like_html(text: str) -> bool:
 def extract_code(subject: str | None, body: str | None) -> str | None:
     """Pull a standalone six-digit code out of an Epic security e-mail.
 
-    The subject wins when it carries a code. In the body I prefer a number near a word like
-    "code"/"код", then a number set apart on its own line, then the only number present.
+    The subject wins. In the body I prefer a number near a word like "code"/"код", then one
+    alone on its line, then the only number present.
     """
     subject = html.unescape(subject or "").replace(" ", " ")
     if m := _CODE_RE.search(subject):
@@ -155,7 +150,7 @@ def _decode(value: str | None) -> str:
 
 
 def message_text(msg: Message) -> str:
-    """Concatenate the text/plain and text/html parts of a message."""
+    """Text/plain and text/html parts of a message, joined."""
     parts: list[str] = []
     for part in msg.walk() if msg.is_multipart() else [msg]:
         if part.get_content_maintype() != "text":
@@ -190,9 +185,9 @@ def _is_epic_domain(domain: str) -> bool:
 def passes_dkim(msg: Message) -> bool:
     """False when the receiving server says no valid epicgames.com DKIM signature was found.
 
-    Only the topmost Authentication-Results counts: that one is added by the mailbox's own
-    server, the ones below could come from the sender. No header at all (not every provider
-    adds one) keeps the old From-only behaviour.
+    I trust only the topmost Authentication-Results: the mailbox's own server adds it, lower
+    ones could come from the sender. With no header (not every provider adds one) I rely on
+    the From check alone.
     """
     results = msg.get_all("Authentication-Results")
     if not results:
@@ -211,9 +206,6 @@ def code_from_message(msg: Message) -> str | None:
     return extract_code(_decode(msg.get("Subject")), message_text(msg))
 
 
-# ---------------------------------------------------------------- IMAP
-
-
 @dataclass
 class MailCode:
     code: str
@@ -221,8 +213,8 @@ class MailCode:
 
 
 def imap_ssl_context() -> ssl.SSLContext:
-    # Without an explicit context imaplib uses ssl._create_stdlib_context, which skips
-    # certificate and host checks: a spoofed Wi-Fi could then read the app password.
+    # imaplib's default ssl._create_stdlib_context skips certificate and host checks, so a
+    # spoofed Wi-Fi could read the app password.
     return ssl.create_default_context()
 
 

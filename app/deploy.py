@@ -1,11 +1,4 @@
-"""Entry point.
-
-uv run app/deploy.py            claim now, then keep running on schedule (ENABLE_APSCHEDULER)
-uv run app/deploy.py --once     claim once and exit (exit code 0 ok, 1 problems, 2 settings)
-uv run app/deploy.py --check    verify settings, Gemini, Telegram, mail and Epic without a browser
-uv run app/deploy.py --login    open a visible browser window and sign in by hand
-uv run app/deploy.py --fetch-browser   install the tested Camoufox browser build
-"""
+"""Entry point. Exit codes: 0 ok, 1 problems, 2 settings; the modes are listed in --help."""
 
 from __future__ import annotations
 
@@ -142,17 +135,13 @@ def _settings() -> EpicSettings:
     return settings_module.settings
 
 
-# ---------------------------------------------------------------- browser
-
-
 def use_private_browser_dir() -> Path | None:
     """With EPIC_CLAIMER_HOME set, keep the browser in <home>/browser instead of the per-user
     cache shared by every Camoufox install on the machine.
 
-    Camoufox 0.5 rewrites that shared folder in its own layout and 0.4 then sees no browser
-    (it happened on the dev machine). camoufox.pkgman reads INSTALL_DIR at call time, so one
-    assignment moves every lookup. Docker and Actions leave the variable unset and keep
-    the default location their `camoufox fetch` step fills.
+    Camoufox 0.5 rewrites that shared folder in its own layout and 0.4 then sees no browser.
+    camoufox.pkgman reads INSTALL_DIR at call time, so one assignment moves every lookup.
+    Docker and Actions leave the variable unset and keep the default location.
     """
     if not CLAIMER_HOME:
         return None
@@ -290,8 +279,6 @@ def ensure_browser() -> None:
 class BrowserProblem(Exception):
     pass
 
-
-# ---------------------------------------------------------------- ffmpeg for RECORD_VIDEO
 
 # Playwright writes the video through its own ffmpeg build, which `camoufox fetch` never
 # installs, so a clean machine with RECORD_VIDEO=true dies at launch without it.
@@ -565,9 +552,6 @@ def explain_error(err: BaseException) -> str:
     return f"внутренняя ошибка ({name}), подробности в логе"
 
 
-# ---------------------------------------------------------------- one account / one run
-
-
 def explain_captcha_failures(results, watch) -> None:
     """Add the Gemini side of the story to a claim that failed on the captcha: "captcha
     not passed" alone sends people after their key when the server was merely busy."""
@@ -703,9 +687,6 @@ async def run_all_accounts(headless: bool | None = None) -> RunReport:
     return report
 
 
-# ---------------------------------------------------------------- stop handling
-
-
 def install_stop_handlers(stop: asyncio.Event) -> None:
     loop = asyncio.get_running_loop()
 
@@ -739,9 +720,6 @@ async def run_until_stopped(stop: asyncio.Event, work: Awaitable):
     with suppress(BaseException):
         await asyncio.wait_for(task, STOP_GRACE_SECONDS)
     return None
-
-
-# ---------------------------------------------------------------- modes
 
 
 def safe_summary(s: EpicSettings) -> List[str]:
@@ -913,9 +891,6 @@ async def manual_login(email_filter: str | None) -> int:
             logger.debug(redact("".join(traceback.format_exception(err))))
             print(f"❌ {who}: {explain_error(err)}")
     return EXIT_OK if ok_all else EXIT_FAILED
-
-
-# ---------------------------------------------------------------- --check
 
 
 GEMINI_CHECK_ATTEMPTS = 3
@@ -1155,9 +1130,6 @@ async def run_check() -> int:
         return EXIT_CONFIG
     print("Итог: всё в порядке" if not failed else "Итог: есть проблемы (❌ выше)")
     return EXIT_FAILED if failed else EXIT_OK
-
-
-# ---------------------------------------------------------------- main
 
 
 def parse_args(argv: List[str] | None):

@@ -1,9 +1,4 @@
-"""hCaptcha on Epic pages: spotting a challenge on screen and solving it in bounded rounds.
-
-The same approach as the claim flow in epic_games_service: the solver only runs while a
-challenge is really shown, every round has a time budget, and its queues are cleaned so a
-leftover answer from an earlier check never passes for a fresh one.
-"""
+"""hCaptcha on Epic pages: detecting a visible challenge and solving it in bounded rounds."""
 
 from __future__ import annotations
 
@@ -21,7 +16,7 @@ from utils import short_error
 BUDGET_SLACK = 10.0
 
 SOLVED = "solved"
-REJECTED = "rejected"  # hCaptcha checked the answer and said no
+REJECTED = "rejected"  # hCaptcha checked the answer and refused it
 TIMEOUT = "timeout"
 ERROR = "error"
 GONE = "gone"  # the page moved on while the solver was still busy
@@ -34,13 +29,11 @@ OUTCOME_TEXT = {
 
 
 def enable_thinking(models) -> list[str]:
-    """Let Gemini 3.x models the solver does not know think at the HIGH level.
+    """Make hcaptcha-challenger think at the HIGH level on Gemini 3.x models it does not know.
 
-    hcaptcha-challenger 0.19.0 sets thinking_level=HIGH only for the models in its own
-    THINKING_LEVEL_MODELS list; any other model gets include_thoughts=True and no level,
-    and gemini-3.5-flash-lite then answers without thinking at all (0 thought tokens in a
-    probe on 2026-12-10, 83 with HIGH). Spatial tasks ("click all the items that...") need
-    that reasoning. The provider reads the list object at call time, so appending is enough.
+    In 0.19.0 only models in its THINKING_LEVEL_MODELS get thinking_level=HIGH; otherwise
+    gemini-3.5-flash-lite answers with 0 thought tokens (probe on 2026-12-10; 83 with HIGH),
+    which is too weak for spatial tasks. The list is read at call time, so appending is enough.
     """
     from hcaptcha_challenger.models import THINKING_LEVEL_MODELS
 
@@ -78,8 +71,7 @@ async def challenge_visible(page: Page) -> bool:
 def reset_solver_queues(agent: Any) -> int:
     """Drop stale answers and all but the newest challenge payload.
 
-    An old "pass" in the response queue makes wait_for_challenge() return success without
-    solving anything; an old payload would describe a challenge that is no longer shown.
+    A leftover "pass" makes wait_for_challenge() report success without solving anything.
     """
     dropped = 0
     responses = getattr(agent, "_captcha_response_queue", None)
@@ -109,9 +101,8 @@ FAILED = (REJECTED, TIMEOUT, ERROR)
 class CaptchaRounds:
     """One AgentV per page, used only for challenges that are actually on screen.
 
-    The budget is failures in a row, not rounds: from a datacenter Epic asks at the e-mail,
-    the password and the 2FA step alike (cloud run 5), and a solved round or one that
-    vanished by itself costs nothing.
+    I budget failures in a row, not rounds: from a datacenter Epic asks at the e-mail, password
+    and 2FA steps alike (cloud run 5), and a solved or self-vanished round costs nothing.
     """
 
     def __init__(self, page: Page, config, max_failures: int):
@@ -146,7 +137,7 @@ class CaptchaRounds:
             reset_solver_queues(self.agent)
 
     def attach(self) -> None:
-        # The agent must hear getcaptcha before the challenge opens, so it joins early.
+        # I attach early: the agent must see getcaptcha before the challenge opens.
         enable_thinking(
             getattr(self.config, name, None)
             for name in (
@@ -159,8 +150,8 @@ class CaptchaRounds:
         self.agent = AgentV(page=self.page, agent_config=self.config)
 
     def detach(self) -> None:
-        """Stop the solver from reacting to responses: a late hsw.js on a closing page
-        otherwise ends in "Target page, context or browser has been closed"."""
+        """Stop the solver reacting to responses; a late hsw.js on a closing page otherwise
+        fails with "Target page, context or browser has been closed"."""
         if self.agent is None:
             return
         with suppress(Exception):
@@ -168,8 +159,7 @@ class CaptchaRounds:
         self.agent = None
 
     async def solve(self, moved_on: Callable[[], Awaitable[bool]] | None = None) -> str:
-        """Run one bounded round; `moved_on` lets the caller stop it once the page has
-        clearly gone past the challenge."""
+        """Run one bounded round; `moved_on` lets the caller stop it once the page is past it."""
         if self.agent is None:
             self.attach()
         dropped = reset_solver_queues(self.agent)

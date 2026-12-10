@@ -1,7 +1,7 @@
-"""Friendly front end for Epic-Claimer: setup wizard, one-off run, autostart.
+"""Front end for Epic-Claimer: setup wizard, one-off run, autostart.
 
-Started by start.bat / start.sh / start.command through `uv run`, so it only uses the standard
-library plus python-dotenv (a dependency of pydantic-settings, which the app already needs).
+It runs before the app's dependencies are guaranteed, so I use only the standard library
+and python-dotenv.
 """
 
 from __future__ import annotations
@@ -54,9 +54,6 @@ APP_PASSWORD_URL = "https://myaccount.google.com/apppasswords"
 _DOLLAR_ESCAPE = "${EPIC_CLAIMER_LITERAL_DOLLAR:-$}"
 
 
-# ---------------------------------------------------------------- console
-
-
 def setup_console() -> None:
     os.environ.setdefault("PYTHONUTF8", "1")
     if IS_WINDOWS:
@@ -77,9 +74,6 @@ def setup_console() -> None:
 
 def say(text: str = "") -> None:
     print(text, flush=True)
-
-
-# ---------------------------------------------------------------- home and .env
 
 
 def default_home(platform: str | None = None, env=None) -> Path:
@@ -159,9 +153,6 @@ def mask_value(key: str, value: str) -> str:
 
 def is_configured(values: dict[str, str]) -> bool:
     return all(values.get(k) for k in REQUIRED_KEYS)
-
-
-# ---------------------------------------------------------------- questions
 
 
 def ask_text(prompt: str, current: str = "", key: str = "", optional: bool = False) -> str:
@@ -354,9 +345,6 @@ def wizard_and_save(home: Path) -> dict[str, str]:
     return values
 
 
-# ---------------------------------------------------------------- browser
-
-
 _MISSING_LIB = re.compile(
     r"(cannot open shared object file|ImportError:\s*lib[\w.+-]+\.so|"
     r"lib[\w.+-]+\.so[\w.]*:.*No such file)",
@@ -431,9 +419,6 @@ def ensure_browser(check=browser_ready, runner=subprocess.call) -> bool:
         return False
     say("Браузер скачан.")
     return True
-
-
-# ---------------------------------------------------------------- running the app
 
 
 def child_env() -> dict[str, str]:
@@ -610,9 +595,6 @@ def cmd_quiet_run(home: Path) -> int:
         )
         fh.write(f"=== код выхода: {code} ===\n")
     return code
-
-
-# ---------------------------------------------------------------- entry
 
 
 def build_parser() -> argparse.ArgumentParser:

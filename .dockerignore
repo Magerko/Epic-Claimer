@@ -1,13 +1,11 @@
-# Secrets: never send any .env file to the build context, at any depth
+# I never send any .env file to the build context, at any depth
 **/.env
 **/.env.*
 **/.envrc
 
-# Git
 .git
 .gitignore
 
-# Python
 **/__pycache__/
 **/*.py[cod]
 .venv/
@@ -15,14 +13,12 @@ venv/
 ENV/
 env/
 
-# IDE and local tools
 .idea/
 .vscode/
 .vs/
 .claude/
 CLAUDE.md
 
-# Cache and temp files
 **/.cache/
 .pytest_cache/
 .coverage
@@ -36,15 +32,12 @@ CLAUDE.md
 **/Thumbs.db
 tmp/
 
-# Dev tools
 .python-version
 .editorconfig
 
-# Logs
 **/*.log
 logs/
 
-# Build artifacts
 dist/
 build/
 *.egg-info/

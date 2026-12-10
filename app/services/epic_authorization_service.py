@@ -33,10 +33,9 @@ URL_STORE_SIGNIN = "https://store.epicgames.com/login?lang=en-US&state=%2Fen-US%
 ACCOUNT_TILE = 'div[role="button"][data-account-id]'
 STORE_SSO_TIMEOUT = 40
 
-# Epic may put a visible hCaptcha after the e-mail, after the password or after the 2FA code
-# (from datacenter addresses it does so right after the e-mail), so the sign-in is a loop over
-# page states rather than a fixed sequence of clicks.
-# Failed rounds in a row on one page; solved rounds and ones that vanish cost nothing.
+# Epic may show hCaptcha after the e-mail, the password or the 2FA code (from datacenter
+# addresses, right after the e-mail), so I loop over page states instead of fixed clicks.
+# Failed rounds in a row on one page; solved or vanished rounds cost nothing.
 LOGIN_CAPTCHA_FAILURES = 3
 # A ceiling on all rounds of one sign-in attempt, so a page that keeps asking ends somewhere.
 MAX_CAPTCHA_ROUNDS = 10
@@ -45,8 +44,7 @@ LOGIN_POLL = 0.5
 LOGIN_IDLE_TIMEOUT = 60
 # The flow limit is this plus the captcha rounds' own budgets.
 LOGIN_BASE_TIMEOUT = 180
-# A form that is still there this long after I submitted it (and no captcha in between)
-# gets submitted again.
+# A form still shown this long after I submitted it (with no captcha in between) is resubmitted.
 RESUBMIT_AFTER = 20
 MAX_SUBMITS = 3
 CAPTCHA_GONE_AFTER = 4
@@ -87,9 +85,9 @@ STEP_NAMES = {
     "success": "вход выполнен",
 }
 
-# Playwright's is_visible() is true for anything with a box, and Epic's e-mail step carries
-# a password input for autofill parked at left:-9999px, 1x1, opacity 0. "Shown" here means
-# a person could actually see and use it.
+# Playwright's is_visible() is true for anything with a box, and Epic's e-mail step carries a
+# password input for autofill parked at left:-9999px, 1x1, opacity 0. So "shown" here means
+# a person could see and use it.
 SHOWN_JS = """(el, needEditable) => {
   const r = el.getBoundingClientRect();
   if (r.width < 4 || r.height < 4 || r.right <= 0 || r.bottom <= 0) return false;
@@ -148,7 +146,7 @@ _GEMINI_MODEL = re.compile(
     r"is not found for API version|NOT_FOUND|not supported for generateContent"
 )
 _GEMINI_QUOTA = re.compile(r"RESOURCE_EXHAUSTED|exceeded your current quota|\b429\b")
-# A bare "500" also turns up in coordinates and sizes in the solver's log, so I want the
+# A bare "500" also appears in coordinates and sizes in the solver's log, so I require the
 # status name right after the code.
 _GEMINI_BUSY = re.compile(
     r"\b50[0234][ .:]+(?:[A-Z_]{4,}|Service|Bad Gateway)|UNAVAILABLE|overloaded|high demand"
@@ -424,10 +422,9 @@ class EpicAuthorization:
                 self._is_refresh_csrf_signal.put_nowait(result)
 
     async def _dismiss_post_login_prompts(self):
-        """Click through the optional prompts Epic shows right after sign-in (the
-        security check, the "set up 2FA" offer, etc.) until the account page settles.
+        """Click through the optional prompts Epic shows after sign-in until the page settles.
 
-        #login-reminder-prompt-setup-tfa-skip is the button that declines the 2FA setup.
+        #login-reminder-prompt-setup-tfa-skip declines the "set up 2FA" offer.
         """
         await self.page.goto("https://www.epicgames.com/account/personal", wait_until="networkidle")
 
@@ -444,14 +441,13 @@ class EpicAuthorization:
     async def _save_snapshot(self, tag: str, keep_frames: bool = False) -> None:
         """Screenshot plus cleaned markup of the page, for runs nobody watched (Actions).
 
-        Held in memory and written only if the sign-in fails, and then only the last state
-        and the last captcha round: the password step shows the e-mail on the screenshot,
-        and a sign-in that worked has nothing to explain. DEBUG_SNAPSHOTS=true writes every
-        step right away, as the claim flow does.
+        I keep it in memory and write only the last state and the last captcha round, and only
+        if the sign-in fails: the password step shows the e-mail on the screenshot. With
+        DEBUG_SNAPSHOTS=true every step is written at once.
 
-        The account pages show name, e-mail and country; I never keep anything of them.
-        The HTML goes through the claim flow's cleaner: scripts, form values, tokens in URLs
-        and e-mail addresses are gone, the layout and visible texts stay.
+        Account pages show name, e-mail and country, so I never keep those. The HTML goes
+        through the claim flow's cleaner: scripts, form values, URL tokens and e-mail addresses
+        are removed, layout and visible text stay.
         """
         if "/account" in urlsplit(self.page.url).path:
             return
@@ -647,11 +643,10 @@ class EpicAuthorization:
         return None
 
     def _give_up(self, prefix: str = "") -> LoginFailure:
-        """The final word on a sign-in that the captcha side did not let through.
+        """The final failure for a sign-in the captcha side did not let through.
 
-        It names what happened last and in substance; Gemini 503s the solver got past by
-        retrying are not a reason. Another whole attempt would repeat the same reloads, so
-        it is not retried.
+        It names the last real problem; Gemini 503s the solver got past by retrying do not
+        count. I do not retry: another attempt would repeat the same reloads.
         """
         rounds = self._captcha.total
         facts = [f"капча: решено {self._captcha.solved} из {rounds}"] if rounds else []
@@ -951,7 +946,6 @@ class EpicAuthorization:
         with GeminiErrorWatch() as watch:
             self._watch = watch
             try:
-                # The solver has to hear getcaptcha before any challenge opens.
                 self._captcha.attach()
                 await self.page.goto(URL_LOGIN_POINT, wait_until="domcontentloaded")
                 await self._sign_in_flow(watch)

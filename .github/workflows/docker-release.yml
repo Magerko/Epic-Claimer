@@ -1,5 +1,4 @@
-# Сборка Docker-образа и публикация в GitHub Container Registry (ghcr.io)
-# при публикации релиза. Для запуска через GitHub Actions этот файл не нужен.
+# Builds the Docker image and publishes it to ghcr.io on a release. Not needed to run via Actions.
 name: Docker image
 
 on:
