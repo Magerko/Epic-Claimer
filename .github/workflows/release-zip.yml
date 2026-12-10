@@ -1,0 +1,42 @@
+name: Release archive
+
+# Attaches Epic-Claimer.zip to every published release, so the README can link
+# to /releases/latest/download/Epic-Claimer.zip and GitHub counts the downloads.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to attach the archive to
+        required: true
+      ref:
+        description: Commit, branch or tag to pack (the release tag if empty)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    name: Build and attach Epic-Claimer.zip
+    # Copies made from the template have no releases of their own to serve.
+    if: ${{ github.repository == 'Magerko/Epic-Claimer' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Pack the sources and upload the archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          REF: ${{ inputs.ref || inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          git init -q src
+          git -C src fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" "$REF"
+          git -C src archive --format=zip --prefix=Epic-Claimer/ -o "$PWD/Epic-Claimer.zip" FETCH_HEAD
+          unzip -l Epic-Claimer.zip | tail -n 1
+          gh release upload "$TAG" Epic-Claimer.zip --clobber --repo "$GITHUB_REPOSITORY"

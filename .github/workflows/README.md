@@ -1,5 +1,9 @@
-# Запуск в облаке GitHub
+# Running in the GitHub cloud
 
-Пошаговая инструкция (создание приватной копии, секреты, первый запуск, расписание) находится в основном README, в разделе [Способ 1. В облаке GitHub](../../README.md#способ-1-в-облаке-github).
+The step-by-step guide (making a private copy, secrets, the first run, the schedule) is in the main README:
 
-Сам workflow лежит в файле [epic-claimer.yml](epic-claimer.yml).
+- English: [Option 1. In the GitHub cloud](../../README.md#option-1-in-the-github-cloud)
+- Русский: [Способ 1. В облаке GitHub](../../README.ru.md#способ-1-в-облаке-github)
+- Українська: [Спосіб 1. У хмарі GitHub](../../README.uk.md#спосіб-1-у-хмарі-github)
+
+The workflow itself is in [epic-claimer.yml](epic-claimer.yml). [release-zip.yml](release-zip.yml) only attaches the download archive to releases of the original project and does nothing in your copy.
