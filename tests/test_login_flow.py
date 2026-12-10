@@ -496,9 +496,11 @@ class SnapshotPage:
         self.main_frame = object()
         self.frames = [self.main_frame]
 
-    async def screenshot(self, path, timeout=None):
-        with open(path, "wb") as f:
-            f.write(b"png")
+    async def screenshot(self, path=None, timeout=None):
+        return b"png"
+
+    async def goto(self, url, **kwargs):
+        return None
 
     async def content(self):
         return (
@@ -517,12 +519,75 @@ def test_failure_snapshot_is_sanitized(monkeypatch, tmp_path):
         page, EpicAccount(email="player.one@example.com", password="pw-123456")
     )
     asyncio.run(auth._save_snapshot("login-captcha"))
+    auth._finish_snapshots(failed=True)
     files = sorted(p.name.rsplit(".", 1)[1] for p in (tmp_path / "authorization").iterdir())
     assert files == ["html", "png"]
     html = next((tmp_path / "authorization").glob("*.html")).read_text("utf-8")
     assert "One more step" in html
     for leaked in ("player.one", "pw-123456", "SECRETSTATE", "token='abc'"):
         assert leaked not in html, leaked
+
+
+class NoSolver:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def attach(self):
+        pass
+
+    def detach(self):
+        pass
+
+
+def run_login(monkeypatch, tmp_path, outcome, debug=False):
+    """_login() with a scripted flow that passes through captcha and 2FA steps."""
+    monkeypatch.setattr(auth_mod, "SCREENSHOTS_DIR", tmp_path)
+    monkeypatch.setattr(auth_mod, "CaptchaRounds", NoSolver)
+    if debug:
+        monkeypatch.setenv("DEBUG_SNAPSHOTS", "true")
+    else:
+        monkeypatch.delenv("DEBUG_SNAPSHOTS", raising=False)
+    auth = EpicAuthorization(SnapshotPage(), EpicAccount(email="p@x.com", password="pw"))
+
+    async def flow(_watch):
+        for tag in ("captcha1", "captcha2", "mfa-form", "captcha3", "reload1"):
+            await auth._save_snapshot(tag)
+        if outcome == "fail":
+            raise LoginFailure(LoginReason.CAPTCHA, text="Epic не принял решённую капчу")
+
+    async def no_prompts():
+        return None
+
+    auth._sign_in_flow = flow
+    auth._dismiss_post_login_prompts = no_prompts
+    if outcome == "fail":
+        with pytest.raises(LoginFailure):
+            asyncio.run(auth._login())
+    else:
+        asyncio.run(auth._login())
+    folder = tmp_path / "authorization"
+    if not folder.exists():
+        return []
+    return sorted({p.name.split("-")[0] for p in folder.iterdir()})
+
+
+def test_successful_sign_in_leaves_no_snapshots(monkeypatch, tmp_path):
+    assert run_login(monkeypatch, tmp_path, "ok") == []
+
+
+def test_failed_sign_in_keeps_last_state_and_last_captcha(monkeypatch, tmp_path):
+    assert run_login(monkeypatch, tmp_path, "fail") == ["captcha3", "login"]
+    assert len(list((tmp_path / "authorization").glob("*.png"))) == 2
+
+
+def test_debug_snapshots_write_every_step(monkeypatch, tmp_path):
+    assert run_login(monkeypatch, tmp_path, "ok", debug=True) == [
+        "captcha1",
+        "captcha2",
+        "captcha3",
+        "mfa",
+        "reload1",
+    ]
 
 
 def test_enable_thinking_gives_lite_a_thinking_level():

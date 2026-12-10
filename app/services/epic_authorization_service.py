@@ -10,6 +10,7 @@ from contextlib import suppress
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from loguru import logger
@@ -330,6 +331,12 @@ class GeminiErrorWatch:
         return None
 
 
+class LoginSnapshot(NamedTuple):
+    name: str
+    png: bytes | None
+    html: str
+
+
 def url_for_log(url: str) -> str:
     return re.sub(r"[0-9a-f]{32}", "<id>", url.split("?")[0].split("#")[0])
 
@@ -384,6 +391,7 @@ class EpicAuthorization:
         self._captcha_hidden_at: float | None = None
         self._captcha: CaptchaRounds | None = None
         self._watch: GeminiErrorWatch | None = None
+        self._pending_snapshots: dict[str, LoginSnapshot] = {}
 
     async def _on_response_anything(self, r: Response):
         if r.request.method != "POST":
@@ -436,39 +444,83 @@ class EpicAuthorization:
     async def _save_snapshot(self, tag: str, keep_frames: bool = False) -> None:
         """Screenshot plus cleaned markup of the page, for runs nobody watched (Actions).
 
+        Held in memory and written only if the sign-in fails, and then only the last state
+        and the last captcha round: the password step shows the e-mail on the screenshot,
+        and a sign-in that worked has nothing to explain. DEBUG_SNAPSHOTS=true writes every
+        step right away, as the claim flow does.
+
         The account pages show name, e-mail and country; I never keep anything of them.
         The HTML goes through the claim flow's cleaner: scripts, form values, tokens in URLs
         and e-mail addresses are gone, the layout and visible texts stay.
         """
         if "/account" in urlsplit(self.page.url).path:
             return
+        from services.epic_games_service import debug_snapshots_enabled
+
+        try:
+            snapshot = await self._capture(tag, keep_frames)
+        except Exception as err:
+            logger.debug(f"Cannot take sign-in snapshot: {short_error(err)}")
+            return
+        if debug_snapshots_enabled():
+            self._write_snapshot(snapshot)
+            return
+        if tag.startswith("captcha"):
+            self._pending_snapshots["captcha"] = snapshot
+        self._pending_snapshots["last"] = snapshot
+
+    async def _capture(self, tag: str, keep_frames: bool) -> LoginSnapshot:
         from services.epic_games_service import sanitize_html, sanitize_text
 
+        names = [self.account.email.partition("@")[0]]
+        png = None
+        with suppress(Exception):
+            png = await self.page.screenshot(timeout=15000)
+        parts = [sanitize_text(f"<!-- page: {self.page.url} -->", names)]
+        with suppress(Exception):
+            html = await asyncio.wait_for(self.page.content(), timeout=10)
+            parts.append(sanitize_html(html, names))
+        for i, frame in enumerate(list(self.page.frames)):
+            if frame is self.page.main_frame:
+                continue
+            parts.append(sanitize_text(f"<!-- frame {i}: {frame.url} -->", names))
+            # hCaptcha frames are a large static bundle; the task text is all I need.
+            if "hcaptcha" in (frame.url or "") and not keep_frames:
+                continue
+            with suppress(Exception):
+                html = await asyncio.wait_for(frame.content(), timeout=5)
+                parts.append(sanitize_html(html, names))
+        name = f"{tag}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        return LoginSnapshot(name=name, png=png, html="\n".join(parts))
+
+    @staticmethod
+    def _write_snapshot(snapshot: LoginSnapshot) -> None:
         try:
             folder = SCREENSHOTS_DIR.joinpath("authorization")
             folder.mkdir(parents=True, exist_ok=True)
-            base = folder.joinpath(f"{tag}-{int(time.time())}")
-            names = [self.account.email.partition("@")[0]]
-            with suppress(Exception):
-                await self.page.screenshot(path=f"{base}.png", timeout=15000)
-            parts = [sanitize_text(f"<!-- page: {self.page.url} -->", names)]
-            with suppress(Exception):
-                html = await asyncio.wait_for(self.page.content(), timeout=10)
-                parts.append(sanitize_html(html, names))
-            for i, frame in enumerate(list(self.page.frames)):
-                if frame is self.page.main_frame:
-                    continue
-                parts.append(sanitize_text(f"<!-- frame {i}: {frame.url} -->", names))
-                # hCaptcha frames are a large static bundle; the task text is all I need.
-                if "hcaptcha" in (frame.url or "") and not keep_frames:
-                    continue
-                with suppress(Exception):
-                    html = await asyncio.wait_for(frame.content(), timeout=5)
-                    parts.append(sanitize_html(html, names))
-            Path(f"{base}.html").write_text("\n".join(parts), encoding="utf-8")
+            base = folder.joinpath(snapshot.name)
+            if snapshot.png:
+                Path(f"{base}.png").write_bytes(snapshot.png)
+            Path(f"{base}.html").write_text(snapshot.html, encoding="utf-8")
             logger.debug(f"Saved sign-in snapshot {base.name}.png/.html")
         except Exception as err:
             logger.debug(f"Cannot save sign-in snapshot: {short_error(err)}")
+
+    def _finish_snapshots(self, *, failed: bool) -> None:
+        pending, self._pending_snapshots = self._pending_snapshots, {}
+        if not failed:
+            return
+        kept: list[LoginSnapshot] = []
+        for snapshot in (pending.get("captcha"), pending.get("last")):
+            if snapshot is not None and all(snapshot is not k for k in kept):
+                kept.append(snapshot)
+        for snapshot in kept:
+            self._write_snapshot(snapshot)
+        if kept:
+            logger.warning(
+                f"Saved {len(kept)} sanitized sign-in snapshot(s) to "
+                f"{SCREENSHOTS_DIR.joinpath('authorization')}"
+            )
 
     async def _screenshot(self, tag: str) -> None:
         await self._save_snapshot(tag)
@@ -905,11 +957,13 @@ class EpicAuthorization:
                 await self._sign_in_flow(watch)
             except LoginFailure as failure:
                 await self._save_snapshot(f"login-{failure.reason.value}")
+                self._finish_snapshots(failed=True)
                 raise
             except asyncio.CancelledError:
                 raise
             except Exception as err:
                 await self._save_snapshot("login-error")
+                self._finish_snapshots(failed=True)
                 logger.debug(f"Login crashed at step {self._step}: {short_error(err, 500)}")
                 where = f"шаг: {STEP_NAMES.get(self._step, self._step)}"
                 if isinstance(err, PlaywrightTimeoutError):
@@ -920,6 +974,8 @@ class EpicAuthorization:
             finally:
                 self._captcha.detach()
                 self._watch = None
+                # A sign-in that worked (or was cancelled) leaves nothing on disk.
+                self._finish_snapshots(failed=False)
 
         logger.success("Login success")
         try:

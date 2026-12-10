@@ -201,7 +201,8 @@ def ask_secret(
             hint += ", «-» — убрать]" if optional else "]"
         elif optional:
             hint = " [Enter — пропустить]"
-        answer = reader(f"{prompt}{hint} (ввод скрыт): ").strip()
+        note = " (ввод скрыт)" if hidden else ""
+        answer = reader(f"{prompt}{hint}{note}: ").strip()
         if not answer:
             if current or optional:
                 say("  Оставлено как есть." if current else "  Пропущено.")
