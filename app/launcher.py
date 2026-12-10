@@ -11,6 +11,7 @@ import base64
 import binascii
 import getpass
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,7 @@ REPO_ROOT = APP_DIR.parent
 DEPLOY = APP_DIR / "deploy.py"
 
 IS_WINDOWS = sys.platform == "win32"
-START_NAME = "start.bat" if IS_WINDOWS else "./start.sh"
+START_NAME = "start.bat" if IS_WINDOWS else "bash start.sh"
 
 ENV_KEYS = (
     "EPIC_EMAIL",
@@ -183,8 +184,12 @@ def ask_text(prompt: str, current: str = "", key: str = "", optional: bool = Fal
         return answer
 
 
-def ask_secret(prompt: str, current: str = "", key: str = "", optional: bool = False) -> str:
-    """Hidden input; only the fact of acceptance is echoed."""
+def ask_secret(
+    prompt: str, current: str = "", key: str = "", optional: bool = False, validate=None
+) -> str:
+    """Hidden input; only the fact of acceptance is echoed.
+
+    `validate` may normalize the answer or raise ValueError(message) to ask again."""
     hidden = sys.stdin is not None and sys.stdin.isatty()
     reader = getpass.getpass if hidden else input
     if not hidden:
@@ -206,6 +211,12 @@ def ask_secret(prompt: str, current: str = "", key: str = "", optional: bool = F
         if answer == "-" and optional:
             say("  Убрано.")
             return ""
+        if validate:
+            try:
+                answer = validate(answer)
+            except ValueError as err:
+                say(f"  {err}")
+                continue
         say("  Принято.")
         return answer
 
@@ -224,7 +235,7 @@ def ask_yes_no(prompt: str, default: bool = True) -> bool:
 
 
 def normalize_totp(raw: str) -> str:
-    cleaned = "".join(raw.split()).upper()
+    cleaned = "".join(raw.replace("-", "").split()).upper()
     padded = cleaned + "=" * (-len(cleaned) % 8)
     try:
         base64.b32decode(padded)
@@ -233,6 +244,10 @@ def normalize_totp(raw: str) -> str:
             "секретный ключ — это буквы A–Z и цифры 2–7 (его показывают под QR-кодом)"
         ) from err
     return cleaned
+
+
+def looks_like_gemini_key(key: str) -> bool:
+    return key.startswith(("AIza", "AQ."))
 
 
 def run_wizard(existing: dict[str, str]) -> dict[str, str]:
@@ -257,8 +272,8 @@ def run_wizard(existing: dict[str, str]) -> dict[str, str]:
     say()
     say(f"2. Ключ Google Gemini — он решает капчу. Бесплатно: {GEMINI_URL}")
     key = ask_secret("   Ключ Gemini", existing.get("GEMINI_API_KEY", ""), "GEMINI_API_KEY")
-    if not key.startswith("AIza"):
-        say("  Обычно ключ начинается с «AIza». Если уверены в нём — идём дальше.")
+    if not looks_like_gemini_key(key):
+        say("  Ключ выглядит необычно (обычно он начинается с «AIza» или «AQ.»). Идём дальше.")
     new["GEMINI_API_KEY"] = key
 
     say()
@@ -286,16 +301,12 @@ def run_wizard(existing: dict[str, str]) -> dict[str, str]:
         say(
             "   (в Epic: «Пароль и безопасность» → приложение-аутентификатор → «Ввести ключ вручную»)."
         )
-        while True:
-            raw = ask_secret(
-                "   Секретный ключ", existing.get("EPIC_TOTP_SECRET", ""), "EPIC_TOTP_SECRET"
-            )
-            try:
-                new["EPIC_TOTP_SECRET"] = normalize_totp(raw)
-                break
-            except ValueError as err:
-                say(f"  {err}")
-                existing = {**existing, "EPIC_TOTP_SECRET": ""}
+        new["EPIC_TOTP_SECRET"] = ask_secret(
+            "   Секретный ключ",
+            existing.get("EPIC_TOTP_SECRET", ""),
+            "EPIC_TOTP_SECRET",
+            validate=normalize_totp,
+        )
     elif mode == "3":
         say(f"   Нужен пароль приложения Gmail (16 букв): {APP_PASSWORD_URL}")
         say(
@@ -345,6 +356,47 @@ def wizard_and_save(home: Path) -> dict[str, str]:
 # ---------------------------------------------------------------- browser
 
 
+_MISSING_LIB = re.compile(
+    r"(cannot open shared object file|ImportError:\s*lib[\w.+-]+\.so|"
+    r"lib[\w.+-]+\.so[\w.]*:.*No such file)",
+    re.IGNORECASE,
+)
+
+# From docker/Dockerfile (verified there) plus libgl1/libglib2.0-0, which OpenCV needs on a bare system.
+DEBIAN_PACKAGES = (
+    "libgtk-3-0 libdbus-glib-1-2 libasound2 libx11-xcb1 libxtst6 libatomic1 libgl1 libglib2.0-0"
+)
+
+
+def is_missing_lib_error(text: str) -> bool:
+    return bool(_MISSING_LIB.search(text or ""))
+
+
+def missing_libs_message() -> list[str]:
+    return [
+        "Системе не хватает библиотек, без которых браузер и обработка картинок не запускаются.",
+        "Это не ошибка программы и не проблема с интернетом.",
+        "Debian и Ubuntu — выполните одну команду и запустите программу ещё раз:",
+        f"  sudo apt-get update && sudo apt-get install -y {DEBIAN_PACKAGES}",
+        "Другие дистрибутивы: поставьте через менеджер пакетов аналоги этих библиотек",
+        "(GTK 3, D-Bus GLib, ALSA, libX11-xcb, libXtst, libatomic, OpenGL/libGL, GLib).",
+    ]
+
+
+def check_system_libs() -> bool:
+    """Importing the app is what trips over missing .so files, so I try it up front."""
+    try:
+        import deploy  # noqa: F401
+    except (ImportError, OSError) as err:
+        if is_missing_lib_error(str(err)):
+            for line in missing_libs_message():
+                say(line)
+            return False
+    except Exception:
+        pass
+    return True
+
+
 def browser_ready() -> bool:
     # I reuse the app's own criterion and browser location so the two can never disagree.
     try:
@@ -384,11 +436,65 @@ def ensure_browser(check=browser_ready, runner=subprocess.call) -> bool:
 
 
 def child_env() -> dict[str, str]:
-    return {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    return {
+        **os.environ,
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1",
+        # The app uses this to print commands a beginner can actually type.
+        "EPIC_CLAIMER_LAUNCHER": START_NAME,
+    }
 
 
 def run_deploy(flag: str, *extra: str) -> int:
-    return subprocess.call([sys.executable, str(DEPLOY), flag, *extra], env=child_env())
+    """Run the app, mirror its output live and explain a missing system library if it was the cause."""
+    import codecs
+
+    proc = subprocess.Popen(
+        [sys.executable, str(DEPLOY), flag, *extra],
+        env=child_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    tail = ""
+    try:
+        while chunk := proc.stdout.read1(4096):
+            text = decoder.decode(chunk)
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            tail = (tail + text)[-20000:]
+    except KeyboardInterrupt:
+        proc.terminate()
+        raise
+    code = proc.wait()
+    if code != 0 and is_missing_lib_error(tail):
+        say()
+        for line in missing_libs_message():
+            say(line)
+    return code
+
+
+def app_problems() -> list[str]:
+    """Ask the app's own settings loader (all .env files it reads) what is missing."""
+    import settings
+
+    try:
+        loaded = settings.load_settings()
+    except settings.ConfigError as err:
+        return list(err.lines)
+    return loaded.problems(need_gemini=True)
+
+
+def app_configured() -> bool:
+    try:
+        return not app_problems()
+    except Exception:
+        return False
+
+
+def prepare_app() -> bool:
+    return check_system_libs() and ensure_browser()
 
 
 def login_hint() -> str:
@@ -447,10 +553,9 @@ def offer_autostart(home: Path) -> None:
 
 
 def cmd_default(home: Path) -> int:
-    if not ensure_browser():
+    if not prepare_app():
         return 1
-    env_path = home / ".env"
-    if not is_configured(read_env(env_path)):
+    if not app_configured():
         wizard_and_save(home)
 
     say()
@@ -491,7 +596,7 @@ def cmd_quiet_run(home: Path) -> int:
     with log.open("a", encoding="utf-8", errors="replace") as fh:
         fh.write(f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} запуск по расписанию ===\n")
         fh.flush()
-        if not is_configured(read_env(home / ".env")):
+        if not app_configured():
             fh.write(f"Настройки не заполнены. Запустите {START_NAME} setup\n")
             return 2
         code = subprocess.call(
@@ -538,8 +643,11 @@ def dispatch(args, home: Path) -> int:
             return cmd_default(home)
         return 0
     if cmd in ("check", "login"):
-        if not ensure_browser():
+        if not prepare_app():
             return 1
+        if cmd == "check" and not app_configured():
+            say("Настроек пока нет или они неполные. Запустите настройку: " + START_NAME + " setup")
+            return 2
         if cmd == "check":
             return run_deploy("--check")
         say("Откроется окно браузера: войдите в Epic сами. Окно закроется само после входа.")

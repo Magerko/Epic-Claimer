@@ -22,6 +22,7 @@ call :find_uv
 if defined UV_EXE goto run
 
 echo uv (the Python package manager) was not found. Installing it from https://astral.sh/uv ...
+set "UV_INSTALL_DIR=%USERPROFILE%\.local\bin"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/%UV_VERSION%/install.ps1 | iex"
 call :find_uv
 if defined UV_EXE goto run

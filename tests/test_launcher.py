@@ -313,3 +313,112 @@ def test_secret_prompt_hidden_on_tty(monkeypatch, capsys):
     monkeypatch.setattr(launcher.getpass, "getpass", lambda prompt: "s3cret")
     assert launcher.ask_secret("Пароль") == "s3cret"
     assert "виден" not in capsys.readouterr().out
+
+
+def test_missing_lib_detection():
+    assert launcher.is_missing_lib_error("ImportError: libGL.so.1: cannot open shared object file")
+    assert launcher.is_missing_lib_error(
+        "error while loading shared libraries: libgtk-3.so.0: cannot open shared object file"
+    )
+    assert not launcher.is_missing_lib_error("ModuleNotFoundError: No module named 'cv2'")
+    assert not launcher.is_missing_lib_error("")
+
+
+def test_missing_libs_message_has_apt_command():
+    text = "\n".join(launcher.missing_libs_message())
+    assert "sudo apt-get install -y" in text and "libgtk-3-0" in text and "libgl1" in text
+    dockerfile = launcher.REPO_ROOT / "docker" / "Dockerfile"
+    if dockerfile.is_file():
+        for pkg in ("libgtk-3-0", "libdbus-glib-1-2", "libasound2", "libx11-xcb1", "libxtst6"):
+            assert pkg in dockerfile.read_text(encoding="utf-8")
+
+
+def test_check_system_libs_reports_instead_of_traceback(monkeypatch, capsys):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake(name, *a, **kw):
+        if name == "deploy":
+            raise ImportError("libGL.so.1: cannot open shared object file: No such file")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", fake)
+    assert launcher.check_system_libs() is False
+    out = capsys.readouterr().out
+    assert "apt-get install" in out and "Traceback" not in out
+
+
+def test_totp_checked_before_accepted(monkeypatch, capsys):
+    _feed(monkeypatch, ["abc1", "JBSW-Y3DP-EHPK-3PXP"])
+    assert launcher.ask_secret("Ключ", validate=launcher.normalize_totp) == "JBSWY3DPEHPK3PXP"
+    out = capsys.readouterr().out
+    assert out.index("буквы") < out.index("Принято")
+    assert out.count("Принято") == 1
+
+
+@pytest.mark.parametrize(
+    "key,ok", [("AIzaSyABC", True), ("AQ.FAKEfake0", True), ("sk-123", False), ("", False)]
+)
+def test_gemini_key_shapes(key, ok):
+    assert launcher.looks_like_gemini_key(key) is ok
+
+
+def test_aq_key_gives_no_warning(monkeypatch, capsys):
+    _feed(monkeypatch, ["me@gmail.com", "pw", "AQ.FAKEfake0xyz", "1", ""])
+    launcher.run_wizard({})
+    assert "необычно" not in capsys.readouterr().out
+
+
+def test_app_configured_follows_app_settings(monkeypatch):
+    monkeypatch.setattr(launcher, "app_problems", lambda: [])
+    assert launcher.app_configured()
+    monkeypatch.setattr(launcher, "app_problems", lambda: ["нет ключа"])
+    assert not launcher.app_configured()
+
+    def boom():
+        raise RuntimeError
+
+    monkeypatch.setattr(launcher, "app_problems", boom)
+    assert not launcher.app_configured()
+
+
+def test_quiet_run_unconfigured_writes_log(monkeypatch, tmp_path):
+    monkeypatch.setattr(launcher, "app_configured", lambda: False)
+    assert launcher.cmd_quiet_run(tmp_path) == 2
+    assert "setup" in (tmp_path / "volumes" / "logs" / "autostart.log").read_text("utf-8")
+
+
+def test_check_without_settings_suggests_setup(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(launcher, "prepare_app", lambda: True)
+    monkeypatch.setattr(launcher, "app_configured", lambda: False)
+    args = launcher.build_parser().parse_args(["check"])
+    assert launcher.dispatch(args, tmp_path) == 2
+    assert f"{launcher.START_NAME} setup" in capsys.readouterr().out
+
+
+def test_start_name_form():
+    assert launcher.START_NAME == ("start.bat" if launcher.IS_WINDOWS else "bash start.sh")
+
+
+def test_launcher_variable_reaches_child(monkeypatch, tmp_path, capsys):
+    script = tmp_path / "fake_deploy.py"
+    script.write_text(
+        "import os, sys\nprint('L=' + os.environ['EPIC_CLAIMER_LAUNCHER'])\nsys.exit(3)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(launcher, "DEPLOY", script)
+    assert launcher.run_deploy("--check") == 3
+    assert f"L={launcher.START_NAME}" in capsys.readouterr().out
+
+
+def test_launcher_variable_reaches_quiet_child(monkeypatch, tmp_path):
+    script = tmp_path / "fake_deploy.py"
+    script.write_text(
+        "import os\nprint('L=' + os.environ['EPIC_CLAIMER_LAUNCHER'])\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(launcher, "DEPLOY", script)
+    monkeypatch.setattr(launcher, "app_configured", lambda: True)
+    assert launcher.cmd_quiet_run(tmp_path) == 0
+    log = (tmp_path / "volumes" / "logs" / "autostart.log").read_text("utf-8")
+    assert f"L={launcher.START_NAME}" in log
