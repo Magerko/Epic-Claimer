@@ -209,10 +209,6 @@ def _check_proxy(v):
     return v
 
 
-# Kept for callers that still use the old private name.
-_parse_proxy = parse_proxy
-
-
 def describe_validation_error(err: ValidationError, prefix: str = "") -> List[str]:
     """Field path and error kind only: pydantic would otherwise echo the input, passwords included."""
     lines = []

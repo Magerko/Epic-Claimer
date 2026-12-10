@@ -14,7 +14,6 @@ dependencies = [
 ]
 requires-python = ">=3.12,<3.14"
 authors = [
-    { name = "QIN2DIM", email = "yaoqinse@gmail.com" },
     { name = "Magerko" },
 ]
 description = "🍷 Gracefully claim weekly free games from Epic Store."
