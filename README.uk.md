@@ -439,6 +439,6 @@ docker compose logs -f
 
 ## Подяки та ліцензія
 
-Проєкт заснований на [QIN2DIM/epic-awesome-gamer](https://github.com/QIN2DIM/epic-awesome-gamer). Капчу розв'язує [QIN2DIM/hcaptcha-challenger](https://github.com/QIN2DIM/hcaptcha-challenger). Браузер — [Camoufox](https://github.com/daijro/camoufox).
+Капчу розв'язує [QIN2DIM/hcaptcha-challenger](https://github.com/QIN2DIM/hcaptcha-challenger). Браузер — [Camoufox](https://github.com/daijro/camoufox).
 
 Ліцензія: GPL-3.0, текст у файлі [LICENSE](LICENSE).

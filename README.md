@@ -439,6 +439,6 @@ Variables are read from `.env` files and from environment variables. On a comput
 
 ## Credits and license
 
-The project is based on [QIN2DIM/epic-awesome-gamer](https://github.com/QIN2DIM/epic-awesome-gamer). The captcha is solved by [QIN2DIM/hcaptcha-challenger](https://github.com/QIN2DIM/hcaptcha-challenger). The browser is [Camoufox](https://github.com/daijro/camoufox).
+The captcha is solved by [QIN2DIM/hcaptcha-challenger](https://github.com/QIN2DIM/hcaptcha-challenger). The browser is [Camoufox](https://github.com/daijro/camoufox).
 
 License: GPL-3.0, the text is in the file [LICENSE](LICENSE).
