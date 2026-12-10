@@ -1,176 +1,391 @@
+# Epic-Claimer: забирает бесплатные игры Epic Games Store по расписанию.
+#
+# Работает только в ПРИВАТНОМ репозитории: в публичном задание пропускается.
+# Код программы каждый раз скачивается из публичного репозитория Magerko/Epic-Claimer
+# (последний релиз; закрепить версию можно переменной репозитория EPIC_CLAIMER_REF).
+# Вход в Epic сохраняется между запусками в ветке data-persistence
+# одним зашифрованным файлом.
+
 name: Epic-Claimer
 
 on:
-  # Manual trigger
+  # Кнопка «Run workflow» на вкладке Actions.
   workflow_dispatch:
 
-  # Scheduled trigger - run once daily at 15:55 (UTC)
-#  schedule:
-#    - cron: '55 15 * * *'
+  # Время в UTC. Epic меняет раздачу в 16:00 UTC (летом в 15:00 UTC).
+  # Чтобы отключить расписание, удалите или закомментируйте две строки с cron.
+  schedule:
+    - cron: "23 16 * * *"  # основной запуск, вскоре после смены раздачи
+    - cron: "23 4 * * *"   # запасной запуск через 12 часов
+
+# По умолчанию токен только читает; право записи выдаётся одному заданию ниже.
+permissions:
+  contents: read
+
+# Ручной и плановый запуски не идут одновременно: второй ждёт окончания первого.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Magerko/Epic-Claimer
+  STATE_BRANCH: data-persistence
+  SRC_DIR: epic-claimer-src
 
 jobs:
-  epic-claimer:
+  claim:
+    name: Забрать игры (только в приватном репозитории)
+    if: ${{ github.event.repository.private == true }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    outputs:
+      state-ready: ${{ steps.pack.outputs.ready }}
 
     steps:
-      # Check if repository is private
-      - name: Check repository visibility
-        run: |
-          if [[ "${{ github.event.repository.private }}" != "true" ]]; then
-            echo "⚠️ This workflow must be run in a private repository for security reasons."
-            echo "Please fork this repository and make it private before running this workflow."
-            exit 0
-          fi
-          echo "✅ Running in private repository"
-
-      # Checkout repository
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      # Switch to data-persistence branch
-      - name: Switch to data-persistence branch
-        run: |
-          git config user.name "GitHub Actions"
-          git config user.email "actions@github.com"
-
-          git fetch origin --prune
-
-          if git ls-remote --exit-code --heads origin data-persistence >/dev/null 2>&1; then
-            echo "Switching to existing data-persistence branch..."
-            git checkout -B data-persistence origin/data-persistence
-          else
-            echo "Creating new data-persistence branch..."
-            git checkout -b data-persistence
-            git push -u origin data-persistence
-          fi
-
-      # Clone Epic-Claimer source code
-      - name: Clone Epic-Claimer repository
-        run: |
-          echo "Cloning Epic-Claimer source code..."
-          git clone https://github.com/Magerko/Epic-Claimer.git epic-claimer-src
-          echo "✅ Source code cloned successfully"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-          version: '0.8.0'
-
-      - name: "Set up Python"
-        uses: actions/setup-python@v5
-        with:
-          python-version-file: "./epic-claimer-src/pyproject.toml"
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb libxml2-dev libxslt-dev
-
-      # Install dependencies
-      - name: Install dependencies
-        working-directory: ./epic-claimer-src
-        run: uv sync
-
-      # Install Playwright browsers with retry logic
-      - name: Install Playwright browsers
-        working-directory: ./epic-claimer-src
-        run: |
-          for i in {1..3}; do
-            if uv run camoufox fetch; then
-              echo "✅ Camoufox fetch successful (attempt $i)"
-              break
-            else
-              echo "❌ Camoufox fetch attempt $i failed"
-              if [[ $i -lt 3 ]]; then
-                echo "⏳ Waiting 5 seconds before retry..."
-                sleep 5
-              else
-                echo "⚠️ All camoufox fetch attempts failed"
-                exit 1
-              fi
-            fi
-          done
-
-      # Run Epic-Claimer
-      - name: Run Epic-Claimer
-        working-directory: ./epic-claimer-src
+      - name: Скачать Epic-Claimer
+        id: source
         env:
+          GH_TOKEN: ${{ github.token }}
+          PINNED_REF: ${{ vars.EPIC_CLAIMER_REF }}
+        run: |
+          set -euo pipefail
+          ref="${PINNED_REF:-}"
+          if [ -n "$ref" ]; then
+            echo "Версия закреплена переменной EPIC_CLAIMER_REF: $ref"
+          else
+            status=$(curl -sS --retry 3 -o "$RUNNER_TEMP/release.json" -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$UPSTREAM_REPO/releases/latest")
+            case "$status" in
+              200) ref=$(jq -r .tag_name "$RUNNER_TEMP/release.json") ;;
+              404) ref=main; echo "У $UPSTREAM_REPO пока нет релизов, используется ветка main" ;;
+              *) echo "::error::Не удалось узнать последний релиз $UPSTREAM_REPO (HTTP $status)"; exit 1 ;;
+            esac
+          fi
+          if [[ ! "$ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::Недопустимое значение EPIC_CLAIMER_REF: $ref"
+            exit 1
+          fi
+
+          git init -q "$SRC_DIR"
+          git -C "$SRC_DIR" fetch -q --depth 1 "https://github.com/$UPSTREAM_REPO.git" "$ref"
+          git -C "$SRC_DIR" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          sha=$(git -C "$SRC_DIR" rev-parse HEAD)
+          echo "Запущена версия Epic-Claimer: $ref ($sha)"
+          echo "Версия Epic-Claimer: \`$ref\` (\`${sha:0:12}\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Установить uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          working-directory: ${{ env.SRC_DIR }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Установить зависимости
+        working-directory: ${{ env.SRC_DIR }}
+        run: uv sync --locked --no-dev
+
+      # Только при ручном запуске: понятный список, что настроено, а что нет
+      # (Gemini, почта, Telegram — сюда придёт тестовое сообщение).
+      # Ошибка проверки не останавливает запуск: итог покажет следующий шаг.
+      - name: Проверить настройки
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        continue-on-error: true
+        working-directory: ${{ env.SRC_DIR }}
+        env: &app-env
           EPIC_EMAIL: ${{ secrets.EPIC_EMAIL }}
           EPIC_PASSWORD: ${{ secrets.EPIC_PASSWORD }}
           EPIC_ACCOUNTS: ${{ secrets.EPIC_ACCOUNTS }}
           EPIC_PROXY: ${{ secrets.EPIC_PROXY }}
+          EPIC_TOTP_SECRET: ${{ secrets.EPIC_TOTP_SECRET }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          ENABLE_APSCHEDULER: false
-        run: |
-          echo "Starting Epic-Claimer..."
-          xvfb-run --auto-servernum --server-num=1 --server-args='-screen 0, 1920x1080x24' uv run app/deploy.py
-          echo "Execution completed"
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
+          MAIL_IMAP_HOST: ${{ secrets.MAIL_IMAP_HOST }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ENABLE_APSCHEDULER: "false"
+          # Окружение уже собрано командой uv sync; повторно не синхронизировать.
+          UV_NO_SYNC: "1"
+        run: uv run app/deploy.py --check
 
-      # Copy generated volumes to current repository
-      - name: Copy generated volumes to current repository
-        if: always()
+      - name: Установить виртуальный экран
         run: |
-          echo "Copying generated volumes from source to current repository..."
-          mkdir -p app/volumes
-          if [ -d "epic-claimer-src/app/volumes" ]; then
-            cp -r epic-claimer-src/app/volumes/* app/volumes/ 2>/dev/null || echo "No volumes content to copy"
-            echo "✅ Volumes copied successfully"
-          else
-            echo "⚠️ No volumes directory found in source"
+          if ! command -v xvfb-run >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends xvfb
           fi
 
-      # Check generated files
-      - name: Check generated files
-        if: always()
+      # Браузер Camoufox весит больше гигабайта, поэтому хранится в кэше Actions.
+      # Кэш привязан к проверенной сборке из файла camoufox-browser.txt;
+      # если версия не закреплена, кэш обновляется раз в месяц.
+      - name: Ключ кэша браузера
+        id: browser-key
+        working-directory: ${{ env.SRC_DIR }}
         run: |
-          echo "Checking app volumes content after execution:"
-          find app/volumes -type f -name "*" -exec ls -la {} \; 2>/dev/null || echo "No files found in app/volumes"
-
-      # Commit and push app/volumes data
-      - name: Commit and push app volumes data
-        if: always()
-        run: |
-          git checkout data-persistence
-
-          echo "Current git status:"
-          git status
-
-          echo "Files in app/volumes:"
-          find app/volumes -type f -name "*" 2>/dev/null || echo "No files in app/volumes"
-
-          git add app/volumes/ || true
-
-          if git diff --staged --quiet; then
-            echo "✅ No changes to commit - volumes may be empty or unchanged"
+          package=$(awk '$0 == "name = \"camoufox\"" { getline; gsub(/"/, "", $3); print $3; exit }' uv.lock)
+          build=$(head -n 1 camoufox-browser.txt 2>/dev/null | tr -d '[:space:]' || true)
+          if [ -n "$build" ]; then
+            echo "Закреплённая сборка браузера: $build"
+            echo "key=camoufox-$RUNNER_OS-${package:-unknown}-$build" >> "$GITHUB_OUTPUT"
           else
-            TIMESTAMP=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
-            CHANGED_FILES=$(git diff --staged --name-only | wc -l)
-
-            echo "📝 Committing $CHANGED_FILES changed files..."
-
-            git commit -m "🔄 Update persistence data - $TIMESTAMP" \
-              -m "📊 Workflow run: ${{ github.run_id }}" \
-              -m "🚀 Triggered by: ${{ github.event_name }}" \
-              -m "📁 Files changed: $CHANGED_FILES" || {
-              echo "⚠️ Commit failed, but continuing..."
-            }
-
-            echo "📤 Pushing changes to remote..."
-            for i in {1..3}; do
-              if git push origin data-persistence; then
-                echo "✅ Successfully pushed changes (attempt $i)"
-                break
-              else
-                echo "❌ Push attempt $i failed, retrying in 5 seconds..."
-                sleep 5
-                if [[ $i -eq 3 ]]; then
-                  echo "⚠️ All push attempts failed"
-                fi
-              fi
-            done
+            echo "key=camoufox-$RUNNER_OS-${package:-unknown}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Восстановить браузер из кэша
+        id: browser-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/camoufox
+            ${{ env.SRC_DIR }}/.venv/lib/python3*/site-packages/camoufox/GeoLite2-City.mmdb
+          key: ${{ steps.browser-key.outputs.key }}
+
+      - name: Скачать браузер Camoufox
+        if: ${{ steps.browser-cache.outputs.cache-hit != 'true' }}
+        working-directory: ${{ env.SRC_DIR }}
+        env:
+          UV_NO_SYNC: "1"
+        run: |
+          for attempt in 1 2 3; do
+            if [ -f camoufox-browser.txt ]; then
+              uv run app/deploy.py --fetch-browser && exit 0
+            else
+              uv run camoufox fetch && exit 0
+            fi
+            echo "Попытка $attempt не удалась"
+            sleep $((attempt * 10))
+          done
+          echo "::error::Не удалось скачать браузер Camoufox"
+          exit 1
+
+      - name: Сохранить браузер в кэш
+        if: ${{ steps.browser-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/camoufox
+            ${{ env.SRC_DIR }}/.venv/lib/python3*/site-packages/camoufox/GeoLite2-City.mmdb
+          key: ${{ steps.browser-key.outputs.key }}
+
+      # Профиль браузера с входом в Epic хранится в ветке data-persistence
+      # в файле, зашифрованном ключом из ваших секретов. Если ветки нет или
+      # файл не расшифровался (сменили пароль или ключ Gemini), вход
+      # выполняется заново: это не ошибка.
+      - name: Восстановить сохранённый вход
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EPIC_PASSWORD: ${{ secrets.EPIC_PASSWORD }}
+          EPIC_ACCOUNTS: ${{ secrets.EPIC_ACCOUNTS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          # Любая ошибка здесь означает новый вход, а не сбой: коды возврата проверяются вручную.
+          set +e -uo pipefail
+          volumes="$GITHUB_WORKSPACE/$SRC_DIR/app/volumes"
+          work="$RUNNER_TEMP/state-in"
+          rm -rf "$work"
+          mkdir -p "$work" "$volumes"
+          cold() {
+            rm -rf "$work"
+            echo "::notice title=Сохранённый вход::$1 Вход в Epic будет выполнен заново."
+            exit 0
+          }
+
+          if [ -z "${EPIC_PASSWORD}${EPIC_ACCOUNTS}" ]; then
+            cold "Секреты EPIC_PASSWORD и EPIC_ACCOUNTS не заданы."
+          fi
+
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          # Токен передаётся только в эти вызовы git и не записывается на диск.
+          git_auth() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git "$@"
+          }
+          url="https://github.com/$GITHUB_REPOSITORY.git"
+
+          git_auth ls-remote --exit-code "$url" "refs/heads/$STATE_BRANCH" >/dev/null
+          rc=$?
+          if [ "$rc" -eq 2 ]; then
+            cold "Ветки $STATE_BRANCH пока нет (так и должно быть при первом запуске)."
+          elif [ "$rc" -ne 0 ]; then
+            echo "::warning title=Сохранённый вход::Не удалось прочитать ветку $STATE_BRANCH (код $rc)."
+            cold "Сохранённый вход недоступен."
+          fi
+
+          git init -q "$work/repo"
+          if ! git_auth -C "$work/repo" fetch -q --depth 1 "$url" "refs/heads/$STATE_BRANCH"; then
+            echo "::warning title=Сохранённый вход::Не удалось скачать ветку $STATE_BRANCH."
+            cold "Сохранённый вход недоступен."
+          fi
+
+          if git -C "$work/repo" cat-file -e FETCH_HEAD:state.tar.gz.enc 2>/dev/null; then
+            git -C "$work/repo" show FETCH_HEAD:state.tar.gz.enc > "$work/state.enc"
+            STATE_KEY=$(printf 'epic-claimer-state-v1\n%s\n%s\n%s' \
+              "$EPIC_PASSWORD" "$EPIC_ACCOUNTS" "$GEMINI_API_KEY" | sha256sum | cut -d' ' -f1)
+            echo "::add-mask::$STATE_KEY"
+            export STATE_KEY
+            if ! openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:STATE_KEY \
+                -in "$work/state.enc" -out "$work/state.tgz" 2>/dev/null \
+              || ! tar -tzf "$work/state.tgz" > "$work/list" 2>/dev/null; then
+              cold "Сохранённый вход не расшифровался (скорее всего, изменились пароль или ключ Gemini)."
+            fi
+            if grep -qv '^user_data/' "$work/list" || grep -q '\.\./' "$work/list"; then
+              cold "Архив сохранённого входа повреждён."
+            fi
+            rm -rf "$volumes/user_data"
+            if ! tar -xzf "$work/state.tgz" -C "$volumes" --no-same-owner; then
+              rm -rf "$volumes/user_data"
+              cold "Не удалось распаковать сохранённый вход."
+            fi
+          elif git -C "$work/repo" cat-file -e FETCH_HEAD:app/volumes/user_data 2>/dev/null; then
+            # Прежняя версия workflow хранила app/volumes в ветке обычными файлами.
+            rm -rf "$volumes/user_data"
+            git -C "$work/repo" archive FETCH_HEAD app/volumes/user_data \
+              | tar -x -C "$work" --no-same-owner
+            mv "$work/app/volumes/user_data" "$volumes/user_data"
+            echo "Сохранённый вход перенесён из старого формата ветки $STATE_BRANCH."
+          else
+            cold "В ветке $STATE_BRANCH нет сохранённого входа."
+          fi
+
+          rm -rf "$work"
+          echo "Сохранённый вход восстановлен, профилей: $(find "$volumes/user_data" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+
+      # Красный статус этого шага означает, что игры забрать не удалось:
+      # подробности в логе шага и в итогах запуска (Summary).
+      - name: Забрать бесплатные игры
+        id: run
+        timeout-minutes: 20
+        working-directory: ${{ env.SRC_DIR }}
+        env: *app-env
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
+            uv run app/deploy.py --once
+
+      # Сохраняется только профиль браузера, без кэшей, телеметрии и блокировок.
+      # Ошибка здесь не меняет результат шага выше, но видна в итогах запуска.
+      - name: Упаковать вход для следующего запуска
+        id: pack
+        if: ${{ !cancelled() && (steps.run.outcome == 'success' || steps.run.outcome == 'failure') }}
+        continue-on-error: true
+        env:
+          EPIC_PASSWORD: ${{ secrets.EPIC_PASSWORD }}
+          EPIC_ACCOUNTS: ${{ secrets.EPIC_ACCOUNTS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          volumes="$GITHUB_WORKSPACE/$SRC_DIR/app/volumes"
+          out="$RUNNER_TEMP/state-out"
+          if [ -z "${EPIC_PASSWORD}${EPIC_ACCOUNTS}" ]; then
+            echo "Секреты EPIC_PASSWORD и EPIC_ACCOUNTS не заданы, сохранять нечего."
+            exit 0
+          fi
+          if [ -z "$(find "$volumes/user_data" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)" ]; then
+            echo "Профиль браузера не найден, сохранять нечего."
+            exit 0
+          fi
+
+          rm -rf "$out"
+          mkdir -p "$out"
+          tar -czf "$out/state.tgz" -C "$volumes" \
+            --exclude='cache2' --exclude='startupCache' --exclude='thumbnails' \
+            --exclude='shader-cache' --exclude='jumpListCache' --exclude='OfflineCache' \
+            --exclude='safebrowsing' --exclude='safebrowsing-updating' --exclude='security_state' \
+            --exclude='crashes' --exclude='minidumps' --exclude='Crash Reports' \
+            --exclude='datareporting' --exclude='saved-telemetry-pings' \
+            --exclude='gmp-*' --exclude='favicons.sqlite*' \
+            --exclude='storage/temporary' --exclude='storage/to-be-removed' \
+            --exclude='storage/default/*/cache' --exclude='storage/default/moz-extension+++*' \
+            --exclude='bookmarkbackups' \
+            --exclude='lock' --exclude='.parentlock' --exclude='parent.lock' \
+            --exclude='*.tmp' \
+            user_data
+
+          STATE_KEY=$(printf 'epic-claimer-state-v1\n%s\n%s\n%s' \
+            "$EPIC_PASSWORD" "$EPIC_ACCOUNTS" "$GEMINI_API_KEY" | sha256sum | cut -d' ' -f1)
+          echo "::add-mask::$STATE_KEY"
+          export STATE_KEY
+          openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -md sha256 -pass env:STATE_KEY \
+            -in "$out/state.tgz" -out "$out/state.tar.gz.enc"
+          rm -f "$out/state.tgz"
+          echo "Размер сохранённого входа: $(du -h "$out/state.tar.gz.enc" | cut -f1)"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Передать вход заданию сохранения
+        if: ${{ !cancelled() && steps.pack.outputs.ready == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: state
+          path: ${{ runner.temp }}/state-out/state.tar.gz.enc
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Выгрузить логи и скриншоты
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-and-screenshots
+          path: |
+            ${{ env.SRC_DIR }}/app/volumes/logs/
+            ${{ env.SRC_DIR }}/app/volumes/screenshots/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Отдельное задание с правом записи: скачанный код здесь не запускается,
+  # поэтому у него нет доступа к токену, который может менять репозиторий.
+  save-state:
+    name: Сохранить вход для следующего запуска
+    needs: claim
+    if: ${{ !cancelled() && needs.claim.outputs.state-ready == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Получить упакованный вход
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: state
+          path: ${{ runner.temp }}/state
+
+      # В ветке всегда ровно один коммит: история перезаписывается.
+      - name: Записать в ветку data-persistence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/state-repo"
+          test -s "$RUNNER_TEMP/state/state.tar.gz.enc"
+          rm -rf "$repo"
+          git init -q -b "$STATE_BRANCH" "$repo"
+          mv "$RUNNER_TEMP/state/state.tar.gz.enc" "$repo/"
+          cat > "$repo/README.md" <<'EOF'
+          Служебная ветка Epic-Claimer: зашифрованный профиль браузера со входом в Epic Games.
+          Создаётся и перезаписывается автоматически при каждом запуске. Редактировать не нужно.
+          Если удалить ветку, при следующем запуске вход в Epic будет выполнен заново.
+          EOF
+          git -C "$repo" add state.tar.gz.enc README.md
+          git -C "$repo" -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Сохранённый вход Epic-Claimer (запуск $GITHUB_RUN_NUMBER)"
+
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+                git -C "$repo" push -q --force "https://github.com/$GITHUB_REPOSITORY.git" \
+                "HEAD:refs/heads/$STATE_BRANCH"; then
+              echo "Вход сохранён в ветку $STATE_BRANCH."
+              exit 0
+            fi
+            echo "Попытка $attempt не удалась"
+            sleep $((attempt * 5))
+          done
+          echo "::error title=Сохранённый вход::Не удалось записать ветку $STATE_BRANCH. Результат забора игр смотрите в задании выше; при следующем запуске может понадобиться повторный вход в Epic."
+          exit 1

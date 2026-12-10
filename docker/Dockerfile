@@ -1,33 +1,33 @@
-FROM mcr.microsoft.com/playwright:v1.52.0-noble
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+# syntax=docker/dockerfile:1
+FROM python:3.12-slim-bookworm
 
-USER root
+COPY --from=ghcr.io/astral-sh/uv:0.13.14 /uv /uvx /bin/
+
+# Camoufox ships its own Firefox build and fonts, so only shared libraries are
+# needed here; libatomic1 is for the Node.js driver bundled with Playwright.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        tini xvfb xauth libatomic1 \
+        libgtk-3-0 libdbus-glib-1-2 libasound2 libx11-xcb1 libxtst6 && \
+    rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-SHELL ["/bin/bash", "-c"]
+ENV UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_NO_SYNC=1
 
-ENV DISPLAY=:99 \
-    UV_LINK_MODE=copy
-
-# Install dependencies
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --no-cache --all-extras
+    uv sync --locked --no-dev --no-install-project
 
-# Install system packages, including unzip for the manual installation
-RUN apt-get update -y && \
-    apt-get install -y --no-install-recommends \
-    xvfb \
-    tini \
-    wget \
-    curl \
-    unzip && \
-    rm -rf /var/lib/apt/lists/*
+COPY pyproject.toml uv.lock LICENSE camoufox-browser.txt ./
+COPY app ./app
 
-# Fetching addons and other necessary data.
-# This will detect the pre-installed binaries and skip re-downloading them.
-RUN uv run camoufox fetch
+# The tested browser build from camoufox-browser.txt; the logs the command
+# writes are dropped so the image carries no runtime data.
+RUN uv run app/deploy.py --fetch-browser && rm -rf app/volumes
 
-ADD . /app
+ENTRYPOINT ["/usr/bin/tini", "-g", "--"]
+CMD ["xvfb-run", "--auto-servernum", "--server-args=-screen 0 1920x1080x24", "uv", "run", "app/deploy.py"]

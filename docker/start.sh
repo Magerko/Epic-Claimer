@@ -1,4 +1,5 @@
-docker compose build
-docker compose down
-docker compose up -d
+#!/bin/sh
+set -e
+cd "$(dirname "$0")"
+docker compose up -d --build
 docker compose logs -f

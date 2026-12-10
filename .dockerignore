@@ -1,80 +1,61 @@
+# Secrets: never send any .env file to the build context, at any depth
+**/.env
+**/.env.*
+**/.envrc
+
 # Git
 .git
 .gitignore
 
 # Python
-__pycache__/
-*.py[cod]
-*$py.class
+**/__pycache__/
+**/*.py[cod]
 .venv/
 venv/
 ENV/
 env/
-.env
-.env.*
-.envrc
 
-# IDE
+# IDE and local tools
 .idea/
 .vscode/
 .vs/
+.claude/
+CLAUDE.md
 
 # Cache and temp files
-.cache/
+**/.cache/
 .pytest_cache/
 .coverage
 .ruff_cache/
 .mypy_cache/
 .tox/
 .nox/
+**/*.tmp
+**/*.temp
+**/.DS_Store
+**/Thumbs.db
+tmp/
 
 # Dev tools
 .python-version
 .editorconfig
 
-# Log files
-*.log
+# Logs
+**/*.log
 logs/
-app/logs/
 
 # Build artifacts
 dist/
 build/
 *.egg-info/
-.pybuilder/
-target/
 
-# Docs
-#README.md
-#LICENSE
-#*.md
-
-# Tests
-.hypothesis/
-htmlcov/
-cover/
-nosetests.xml
-coverage.xml
-*.cover
-*.py.cover
-
-# Temp files
-.DS_Store
-Thumbs.db
-*.tmp
-*.temp
-
-# Docker
+# Not needed in the image
 docker/
-examples/
-.dockerignore
-README.md
-app/**/*.md
 .github/
 tests/
-.devcontainer/
-tmp/
-app/tmp/
+scripts/
+README.md
+.dockerignore
 
-# Runtime data (browser profiles, logs, recordings) — never bake into the image
+# Runtime data (browser profiles, logs, screenshots): never bake into the image
 app/volumes/

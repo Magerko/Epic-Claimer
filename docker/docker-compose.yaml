@@ -12,11 +12,15 @@ services:
       - .env
     volumes:
       - "./volumes/:/app/app/volumes/"
-    entrypoint: [ "/usr/bin/tini", "--" ]
-    command: xvfb-run --auto-servernum --server-num=1 --server-args='-screen 0, 1920x1080x24' uv run app/deploy.py
+    # -g delivers signals to the whole process group, so Python gets SIGTERM
+    # directly instead of it stopping at the xvfb-run shell wrapper.
+    entrypoint: ["/usr/bin/tini", "-g", "--"]
+    command: ["xvfb-run", "--auto-servernum", "--server-args=-screen 0 1920x1080x24", "uv", "run", "app/deploy.py"]
+    # Leave time for the browser to close and flush the profile to disk.
+    stop_grace_period: 1m
 
-    # Limit maximum memory to 4GB to prevent C++ memory leaks
+    # Limit maximum memory to 4GB to contain browser memory leaks
     mem_limit: 4g
 
-    # Allocate enough shared memory for Playwright/Chrome to prevent crashes or slowdowns
-    shm_size: '2gb'
+    # Firefox needs more shared memory than Docker's 64MB default
+    shm_size: "2gb"
