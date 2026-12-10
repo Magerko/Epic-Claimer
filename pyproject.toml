@@ -1,14 +1,21 @@
 [project]
 name = "epic-claimer"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
-    "apscheduler>=3.11.0",
+    "apscheduler>=3.11.0,<4",
     "pydantic-settings>=2.8.1",
-    "hcaptcha-challenger[camoufox]>=0.18.10",
+    "hcaptcha-challenger[camoufox]>=0.19.0",
+    "camoufox[geoip]>=0.4.11,<0.5",
+    "google-genai>=1.56.0,<2",
+    "playwright>=1.58,<1.65",
+    "httpx>=0.28.1",
+    "pyotp>=2.9.0",
+    "tzdata>=2025.2",
 ]
-requires-python = ">=3.12,<=3.13"
+requires-python = ">=3.12,<3.14"
 authors = [
-    { name = "QIN2DIM", email = "yaoqinse@gmail.com" }
+    { name = "QIN2DIM", email = "yaoqinse@gmail.com" },
+    { name = "Magerko" },
 ]
 description = "🍷 Gracefully claim weekly free games from Epic Store."
 readme = "README.md"
@@ -18,8 +25,6 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3 :: Only",
@@ -38,8 +43,12 @@ Changelog = "https://github.com/Magerko/Epic-Claimer/releases"
 
 [tool.black]
 line-length = 100
-target-version = ["py310", "py311", "py312", "py313"]
+target-version = ["py312", "py313"]
 skip-string-normalization = true
+
+[tool.pytest.ini_options]
+pythonpath = ["app"]
+testpaths = ["tests"]
 
 
 [dependency-groups]

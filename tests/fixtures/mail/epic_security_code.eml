@@ -1,0 +1,527 @@
+Authentication-Results: mx.google.com;
+       dkim=pass header.i=@fbl.zetaglobal.net header.s=v2 header.b=AAAAAAAA;
+       dkim=pass header.i=@acct.epicgames.com header.s=v2 header.b=BBBBBBBB;
+       spf=pass (google.com: domain of bounce@acct.epicgames.com designates 192.0.2.5 as permitted sender) smtp.mailfrom="bounce@acct.epicgames.com";
+       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=acct.epicgames.com
+From: Epic Games <noreply@acct-auth.epicgames.com>
+To: player@example.com
+Subject: =?utf-8?b?0JLQsNGIINC60L7QtCDQtNCy0YPRhdGE0LDQutGC0L7RgNC90L7QuSA=?=
+ =?utf-8?b?0LDRg9GC0LXQvdGC0LjRhNC40LrQsNGG0LjQuA==?=
+Date: Thu, 10 Dec 2026 18:00:00 +0000
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "https://www.e=
+picgames.com/">
+<html xmlns=3D"https://www.epicgames.com/" xmlns:v=3D"urn:schemas-microsoft-c=
+om:vml" xmlns:o=3D"urn:schemas-microsoft-com:office:office" style=3D"width: 1=
+00%;">
+	<head>
+    <!--[if gte mso 9]><xml>
+  	<o:OfficeDocumentSettings>
+    <o:AllowPNG/>
+    <o:PixelsPerInch>96</o:PixelsPerInch>
+  	</o:OfficeDocumentSettings>
+	</xml><![endif]-->
+	=09
+        <meta name=3D"viewport" content=3D"width=3Ddevice-width" />
+        <!--[if !mso]><!-->
+        <meta http-equiv=3D"X-UA-Compatible" content=3D"IE=3Dedge" />
+        <!--<![endif]-->
+        <meta http-equiv=3D"Content-Type" content=3D"text/html; charset=3DUTF=
+-8" />
+        <meta name=3D"x-apple-disable-message-reformatting" />
+        <meta name=3D"format-detection" content=3D"telephone=3Dno" />
+     =20
+      	<meta name=3D"color-scheme" content=3D"light dark">
+		<meta name=3D"supported-color-schemes" content=3D"light dark">
+			=09
+		<title>Epic Games</title>
+	=09
+		<style>
+		@import url('https://www.epicgames.com/');
+		</style>
+       =20
+        <style type=3D"text/css">
+           	body { width: 100% !important; }
+            body, table, td, a { -webkit-text-size-adjust: 100%; -ms-text-siz=
+e-adjust: 100%; padding:0; margin:0;  }
+            table td {border-collapse: collapse !important;}
+            img { border:0; height:auto; outline:none; text-decoration:none; =
+Player-width:100%; }
+            #outlook a {padding:0;}
+            sup { font-size: 64%; line-height: 100%; vertical-align: top; whi=
+te-space: nowrap; }
+		=09
+			.inter-regular400 {
+			  font-family: 'Inter', sans-serif;
+			  font-optical-sizing: auto;
+			  font-weight: 400;
+			  font-style: normal;
+			}
+		=09
+			.inter-medium500 {
+			  font-family: 'Inter', sans-serif;
+			  font-optical-sizing: auto;
+			  font-weight: 500;
+			  font-style: normal;
+			}
+		=09
+			.inter-tight-bold700 {
+			  font-family: 'Inter Tight', sans-serif;
+			  font-optical-sizing: auto;
+			  font-weight: 700;
+			  font-style: normal;
+			}
+		=09
+			.inter-tight-black900 {
+			  font-family: 'Inter Tight', sans-serif;
+			  font-optical-sizing: auto;
+			  font-weight: 900;
+			  font-style: normal;
+			}
+           =20
+			@media screen and (Player-width: 700px) {
+                .container { width: 100% !important; }
+                .gmailfix { display: none !important; }
+				.med-full { width: 100% !important; Player-width: 100% !important; }
+				.body, .panel { width: 100% !important; Player-width: 100% !important; mi=
+n-width: 100% !important; }
+				.hideOnMobile { display:block; width:100%; height:auto; Player-height:non=
+e; line-height:100%; opacity:1; overflow:visible; font-size:inherit; }
+				.showOnMobile { display:none; width:0; height:0; Player-height:0; line-he=
+ight:0; opacity:0; overflow:hidden; font-size:0; }
+			}
+		=09
+			/* Mobile breakpoint is 440px bc it's the iPhone 16 Pro Player viewport si=
+ze */
+			@media screen and (Player-width: 440px) {
+				.inline { display: inline !important; }
+				.m-full { width: 100% !important; Player-width: 100% !important; }
+				.m-wd { width: auto !important; }
+				.m-hide { display: none !important; }
+           		.m-center { text-align:center !important; }
+				.m-left { text-align:left !important; }
+				.coll { display: block !important; width: 100% !important; }
+				.l-pad-8 { padding-left: 8px !important; padding-right: 8px !important; }
+				.l-pad-20 { padding-left: 20px !important; padding-right: 20px !important=
+; }
+				.l-pad-24 { padding-left: 24px !important; padding-right: 24px !important=
+; }
+				.nl-pad { padding-left: 0 !important; padding-right: 0 !important; }
+				.b-pad-32 { padding-bottom: 32px !important; }
+				.b-pad-20 { padding-bottom: 20px !important; }
+                .b-pad-8 { padding-bottom: 8px !important; }
+				.nb-pad { padding-bottom: 0 !important; }
+				.t-pad-32 { padding-top: 32px !important; }
+				.t-pad-20 { padding-top: 20px !important; }
+				.nt-pad { padding-top: 0 !important; }
+				.t-pad-8 { padding-top: 8px !important; }
+				.bl-center { margin: 0 auto !important; text-align: center !important; }
+				.hideOnMobile { display:none !important; width:0 !important; height:0 !im=
+portant; Player-height:0 !important; line-height:0 !important; opacity:0 !imp=
+ortant; overflow:hidden !important; font-size:0 !important; }
+                .showOnMobile { display:block !important; width:100% !importa=
+nt; height:auto !important; Player-height:none !important; line-height:100% !=
+important; opacity:1 !important; overflow:visible !important; font-size:inher=
+it !important; }
+				.ctn { box-sizing: border-box !important; }
+				.brd-img { overflow: hidden !important; border-radius: 16px !important; b=
+ox-sizing: border-box !important; }
+				.specialLink a { color: #595959 !important; text-decoration: none !import=
+ant; }
+				.inter-tight-black900 { font-weight: 700 !important; }
+				.highlighted-data { font-size: 32px !important; line-height: 36px !import=
+ant; }
+            }
+					=09
+            /* Mobile breakpoint is 440px bc it's the iPhone 16 Pro Player vi=
+ewport size */
+            @media only screen and (Player-width: 440px) {
+                u ~ div {min-width: 95vw;}
+            }
+         =20
+          	/* [data-ogsc] handling dark mode for Outlook */
+			@media (prefers-color-scheme: dark) {=20
+				.container {
+					background-color: #000001 !important;
+				}
+				[data-ogsc] .container { background-color: #000001 !important; }=20
+				.inter-regular400, .inter-medium500, .inter-tight-bold700, .inter-tight-b=
+lack900 {
+					color: #FFFFFE !important;
+				}
+              [data-ogsc] .inter-regular400, [data-ogsc] .inter-medium500, [d=
+ata-ogsc] .inter-tight-bold700, [data-ogsc] .inter-tight-black900 {
+					color: #FFFFFE !important;
+				}
+				.graybox {
+					background-color: #333333 !important;
+					border: 1px solid #222222 !important;
+				}
+              	[data-ogsc] .graybox {
+					background-color: #333333 !important;
+					border: 1px solid #222222 !important;
+				}
+              	.specialLink a { color: #FFFFFE !important; text-decoration: n=
+one !important; }
+               	[data-ogsc] .specialLink a { color: #FFFFFE !important; text-=
+decoration: none !important; }
+          	}
+         =20
+          	@media (prefers-color-scheme: light) {=20
+				.container {
+					background-color: #FFFFFE !important;
+				}
+              	[data-ogsc] .container {
+					background-color: #FFFFFE !important;
+				}
+             =20
+				.inter-regular400,=20
+              	.inter-medium500,=20
+              	.inter-tight-bold700,=20
+              	.inter-tight-black900 {
+					color: #000001 !important;
+				}
+              	[data-ogsc] .inter-regular400,
+              	[data-ogsc] .inter-medium500,=20
+              	[data-ogsc] .inter-tight-bold700,=20
+              	[data-ogsc] .inter-tight-black900 {
+					color: #000001 !important;
+				}
+             =20
+				.graybox {
+					background-color: #F2F2F2 !important;
+					border: 1px solid #E6E6E6 !important;
+				}
+              	[data-ogsc] .graybox {
+					background-color: #F2F2F2 !important;
+					border: 1px solid #E6E6E6 !important;
+				}
+             =20
+                .specialLink a { color: #595959 !important; text-decoration: =
+none !important; }
+              	[data-ogsc] .specialLink a { color: #595959 !important; text-d=
+ecoration: none !important; }
+          }
+					=09
+        </style>
+		<!--[if mso]>
+            <style type=3D"text/css">
+				table { mso-table-lspace: 0pt; mso-table-rspace: 0pt; }
+				td, th, p, span, a, div, em, i, strong, b { font-family: Helvetica, Arial=
+, sans-serif !important; mso-line-height-rule: exactly !important; }
+				.o-btn { padding: 16px 20px !important; }
+				.o-bg { background-color: #101014 !important; }
+            </style>   =20
+        <![endif]-->
+    </head>
+=09
+<!-- START of your variables assignment area -->
+	<!-- Simple assign 'preferred_language' =3D event.event_rtm_eml_svc_svc_acct=
+_twofactor_code.lang (removed) -->
+ 	<!-- Simple assign 'to_twofactor_code' =3D event.event_rtm_eml_svc_svc_acct=
+_twofactor_code.vars.to_twofactor_code (removed) -->
+  	<!-- Simple assign 'to_first_name' =3D event.event_rtm_eml_svc_svc_acct_tw=
+ofactor_code.vars.to_first_name (removed) -->
+  	<!-- Simple assign 'login_country' =3D event.event_rtm_eml_svc_svc_acct_tw=
+ofactor_code.vars.login_country (removed) -->
+<!-- END of your variables assignment area -->
+=09
+<!-- START of the logic used in the template, please don't change -->
+=09
+	<!-- Define text direction (LTR or RTL) and default alignment based on langu=
+age -->
+	<!-- RTL logic: Use ltr -->
+<!-- Java must pass: is_rtl =3D ("ar".equals(lang)) -->
+
+
+	<!-- Define base CSS styles shared by all languages (excluding font-weight t=
+o allow overrides) -->
+	<!-- 'shared_styles' handled by RTL/CJK inline conditionals -->
+
+	<!-- Add extra styles for CJK (Chinese, Japanese, Korean) languages -->
+	<!-- CJK logic: Use  -->
+<!-- Java must pass: is_cjk =3D (lang.equals("ko")||lang.equals("ja")||lang.s=
+tartsWith("zh")) -->
+
+
+	<!-- Apply bold font-weight only for Vietnamese (to avoid fallback to Arial =
+Black, which lacks support for Vietnamese diacritics) -->
+	<!-- 'font_weight_vi' handled by RTL/CJK inline conditionals -->
+
+	<!-- Default <p> tag (left or right aligned depending on language) -->
+	<!-- HTML assign 'p_start' converted to inline partial -->
+
+	<!-- Centered <p> tag for general use -->
+	<!-- HTML assign 'p_center_start' converted to inline partial -->
+
+	<!-- <p> tag for use inside .inter-tight-black900 blocks (left/right aligned=
+), applying bold for Vietnamese -->
+	<!-- HTML assign 'p_black900_start' converted to inline partial -->
+
+	<!-- <p> tag for centered text inside .inter-tight-black900 blocks -->
+	<!-- HTML assign 'p_black900_center_start' converted to inline partial -->
+
+	<!-- Closing </p> tag -->
+	<!-- HTML assign 'p_end' converted to inline partial -->
+
+<!-- END of the logic used in the template, please don't change -->
+<body class=3D"body">
+	<table cellpadding=3D"0" cellspacing=3D"0" border=3D"0" width=3D"100%" style=
+=3D"table-layout:fixed;" role=3D"presentation">
+		<tr>
+			<td align=3D"center" valign=3D"top" bgcolor=3D"#FFFFFE">
+				<table cellpadding=3D"0" cellspacing=3D"0" border=3D"0" align=3D"center" =
+width=3D"700" style=3D"width: 700px;" class=3D"container" role=3D"presentatio=
+n" bgcolor=3D"#FFFFFE">
+					<!-- Start of snippet insertion area -->
+          <tr>
+            <td align=3D"center" valign=3D"top">
+              <div class=3D"showOnMobile"
+                   style=3D"display:none; width:0; height:0; Player-height:0;=
+ line-height:0; opacity:0; overflow:hidden; font-size:0; margin:0; padding:0;=
+">
+                <a href=3D"https://www.epicgames.com/" style=3D"pointer-event=
+s:none; cursor:default;text-decoration: none;"><img
+                    alt=3D"Epic Games" border=3D"0" class=3D"showOnMobile"
+                    src=3D"https://www.epicgames.com/"
+                    style=3D"display:none; width:0; height:0; Player-height:0=
+; line-height:0; opacity:0; overflow:hidden; font-size:0;" /></a>
+              </div><a href=3D"https://www.epicgames.com/"
+                       style=3D"pointer-events:none; cursor:default;text-deco=
+ration: none;"><img alt=3D"Epic Games" border=3D"0"
+                                                                             =
+                  class=3D"hideOnMobile"
+                                                                             =
+                  src=3D"https://www.epicgames.com/"
+                                                                             =
+                  style=3D"display:block; height:80px;" width=3D"700" height=
+=3D"80" /></a>
+            </td>
+          </tr>
+          <!-- Start title -->
+					<tr>
+						<td align=3D"left" dir=3D"ltr" valign=3D"top" style=3D"font-family: 'In=
+ter Tight', Arial, sans-serif;font-weight:900; font-size:32px; line-height:40=
+px; color:#000001; padding: 0 48px 48px 48px;" class=3D"inter-tight-black900 =
+l-pad-24">
+
+							<p dir=3D"ltr" style=3D"text-align: left;  margin: 0; padding: 0; font=
+-family: inherit; font-size: inherit; line-height: inherit;">
+						=09
+								=D0=92=D0=B0=D1=88 =D0=BA=D0=BE=D0=B4 =D0=B4=D0=B2=D1=83=D1=85=D1=84=
+=D0=B0=D0=BA=D1=82=D0=BE=D1=80=D0=BD=D0=BE=D0=B9 =D0=B0=D1=83=D1=82=D0=B5=D0=
+=BD=D1=82=D0=B8=D1=84=D0=B8=D0=BA=D0=B0=D1=86=D0=B8=D0=B8:
+						=09
+							</p>
+
+						</td>
+					</tr>
+					<!-- End title -->
+					<tr>
+						<td align=3D"left" valign=3D"top" style=3D"padding: 0 48px 48px 48px;" =
+class=3D"l-pad-24">
+							<table cellpadding=3D"0" cellspacing=3D"0" border=3D"0" width=3D"100%"=
+ role=3D"presentation">
+								<tr>
+									<td align=3D"center" valign=3D"top" bgcolor=3D"#F2F2F2" style=3D"bor=
+der: 1px solid #E6E6E6; border-radius: 16px; padding: 24px;" class=3D"graybox=
+">
+										<table cellpadding=3D"0" cellspacing=3D"0" border=3D"0" width=3D"10=
+0%" role=3D"presentation">
+											<tr>
+												<td align=3D"center" valign=3D"top" style=3D"font-family: 'Inter =
+Tight', Arial, sans-serif; font-weight:700; font-size:40px; line-height:48px;=
+ color:#000001;" class=3D"inter-tight-bold700 highlighted-data">
+												=09
+													<p dir=3D"ltr" style=3D"text-align: center;  margin: 0; padding:=
+ 0; font-family: inherit; font-size: inherit; line-height: inherit;">
+
+														123456
+
+													</p>
+												=09
+												</td>
+											</tr>
+										</table>
+									</td>
+								</tr>
+							</table>
+						</td>
+					</tr>
+					<tr>
+						<td align=3D"left" dir=3D"ltr" valign=3D"top" style=3D"font-family: 'In=
+ter', Arial, sans-serif; font-weight:400; font-size:18px; line-height:28px; c=
+olor:#000001; padding: 0 48px 48px 48px;" class=3D"inter-regular400 l-pad-24">
+
+							<p dir=3D"ltr" style=3D"text-align: left;  margin: 0; padding: 0; font=
+-family: inherit; font-size: inherit; line-height: inherit;">
+                         =20
+                <!-- Start Greetings -->
+								 =D0=97=D0=B4=D1=80=D0=B0=D0=B2=D1=81=D1=82=D0=B2=D1=83=D0=B9=D1=82=
+=D0=B5 Player!=20
+								<!-- End Greetings -->
+
+              <br /><br />
+
+								=D0=9D=D0=B5=D0=B4=D0=B0=D0=B2=D0=BD=D0=BE =D0=B2=D1=8B =D0=BF=D0=BE=
+=D0=BF=D1=8B=D1=82=D0=B0=D0=BB=D0=B8=D1=81=D1=8C =D0=B7=D0=B0=D0=B9=D1=82=D0=
+=B8 =D0=B2 =D1=83=D1=87=D1=91=D1=82=D0=BD=D1=83=D1=8E =D0=B7=D0=B0=D0=BF=D0=
+=B8=D1=81=D1=8C =D1=81 =D0=BD=D0=BE=D0=B2=D0=BE=D0=B3=D0=BE =D1=83=D1=81=D1=
+=82=D1=80=D0=BE=D0=B9=D1=81=D1=82=D0=B2=D0=B0, =D0=B8=D0=B7 =D0=BD=D0=BE=D0=
+=B2=D0=BE=D0=B3=D0=BE =D0=B1=D1=80=D0=B0=D1=83=D0=B7=D0=B5=D1=80=D0=B0 =D0=B8=
+=D0=BB=D0=B8 =D0=BC=D0=B5=D1=81=D1=82=D0=BE=D0=BF=D0=BE=D0=BB=D0=BE=D0=B6=D0=
+=B5=D0=BD=D0=B8=D1=8F. =D0=98=D1=81=D0=BF=D0=BE=D0=BB=D1=8C=D0=B7=D1=83=D0=B9=
+=D1=82=D0=B5 =D0=B4=D0=B0=D0=BD=D0=BD=D1=8B=D0=B9 =D0=BA=D0=BE=D0=B4, =D1=87=
+=D1=82=D0=BE=D0=B1=D1=8B =D0=B7=D0=B0=D0=B2=D0=B5=D1=80=D1=88=D0=B8=D1=82=D1=
+=8C =D0=BE=D0=BF=D0=B5=D1=80=D0=B0=D1=86=D0=B8=D1=8E. <a style=3D"color: #26B=
+BFF; text-decoration: underline;" href=3D"https://www.epicgames.com/" target=
+=3D"_blank">=D0=A3=D0=B7=D0=BD=D0=B0=D1=82=D1=8C =D0=BF=D0=BE=D0=B4=D1=80=D0=
+=BE=D0=B1=D0=BD=D0=BE=D1=81=D1=82=D0=B8</a>.
+                         =20
+                <br /><br />
+                         =20
+								<!-- Start login_attempt -->
+								<!-- End login_attempt -->
+						=09
+								<!-- Start if_not_you -->
+								=D0=95=D1=81=D0=BB=D0=B8 =D1=8D=D1=82=D0=BE =D0=B1=D1=8B=D0=BB=D0=B8 =
+=D0=BD=D0=B5 =D0=B2=D1=8B, =D1=82=D0=BE <a style=3D"color: #26BBFF; text-deco=
+ration: underline;" href=3D"https://www.epicgames.com/" target=3D"_blank">=D1=
+=81=D0=BC=D0=B5=D0=BD=D0=B8=D1=82=D0=B5 =D0=BF=D0=B0=D1=80=D0=BE=D0=BB=D1=8C<=
+/a>.
+								<!-- End if_not_you -->
+
+                <!-- Start Signoff -->
+                <br><br>
+                =D0=A1=D0=BF=D0=B0=D1=81=D0=B8=D0=B1=D0=BE!<br>
+                =D0=9A=D0=BE=D0=BC=D0=B0=D0=BD=D0=B4=D0=B0 Epic Games
+                <!-- End Signoff -->
+						=09
+							</p>
+
+						</td>
+					</tr>
+
+          <!-- Start of Footer -->
+          <tr>
+            <td align=3D"center" valign=3D"top" style=3D"padding: 0 48px 96px=
+ 48px;" class=3D"l-pad-24">
+              <table cellpadding=3D"0" cellspacing=3D"0" border=3D"0" width=
+=3D"100%" role=3D"presentation">
+                <!-- Element: *FOOTER LOGO* Start -->
+                <tr>
+                  <td align=3D"center" valign=3D"top" style=3D"padding-bottom=
+: 24px; padding-top: 48px; border-top: 1px solid #999999;">
+                    <a href=3D"https://www.epicgames.com/" target=3D"_blank">
+                      <img src=3D"https://www.epicgames.com/" alt=3D"Epic Gam=
+es" width=3D"60" border=3D"0" style=3D"display: block;">
+                    </a>
+                  </td>
+                </tr>
+                <!-- Element: *FOOTER LOGO* End -->
+
+                <!-- Element: *COPYRIGHT* Start -->
+                <tr>
+                  <td align=3D"center" valign=3D"top" style=3D"font-family:'I=
+nter', Arial, sans-serif;color:#595959;font-size:12px; line-height: 18px; let=
+ter-spacing: 2%;" class=3D"inter-regular400">
+
+                    <p dir=3D"ltr" style=3D"text-align: center;  margin: 0; p=
+adding: 0; font-family: inherit; font-size: inherit; line-height: inherit;">
+
+                    &copy; Epic Games, Inc., 2026 =D0=B3. =D0=92=D1=81=D0=B5 =
+=D0=BF=D1=80=D0=B0=D0=B2=D0=B0 =D1=81=D0=BE=D1=85=D1=80=D0=B0=D0=BD=D0=B5=D0=
+=BD=D1=8B. Epic, Epic Games, =D0=BB=D0=BE=D0=B3=D0=BE=D1=82=D0=B8=D0=BF Epic =
+Games, Unreal, Unreal Engine, =D0=BB=D0=BE=D0=B3=D0=BE=D1=82=D0=B8=D0=BF Unre=
+al Engine, Epic Games Store =D0=B8 =D0=BB=D0=BE=D0=B3=D0=BE=D1=82=D0=B8=D0=BF=
+ Epic Games Store =D1=8F=D0=B2=D0=BB=D1=8F=D1=8E=D1=82=D1=81=D1=8F =D1=82=D0=
+=BE=D0=B2=D0=B0=D1=80=D0=BD=D1=8B=D0=BC=D0=B8 =D0=B7=D0=BD=D0=B0=D0=BA=D0=B0=
+=D0=BC=D0=B8 =D0=B8=D0=BB=D0=B8 =D0=B7=D0=B0=D1=80=D0=B5=D0=B3=D0=B8=D1=81=D1=
+=82=D1=80=D0=B8=D1=80=D0=BE=D0=B2=D0=B0=D0=BD=D0=BD=D1=8B=D0=BC=D0=B8 =D1=82=
+=D0=BE=D0=B2=D0=B0=D1=80=D0=BD=D1=8B=D0=BC=D0=B8 =D0=B7=D0=BD=D0=B0=D0=BA=D0=
+=B0=D0=BC=D0=B8 Epic Games, Inc. =D0=B2 =D0=A1=D0=A8=D0=90 =D0=B8 =D0=B2=D1=
+=81=D1=91=D0=BC =D0=BE=D1=81=D1=82=D0=B0=D0=BB=D1=8C=D0=BD=D0=BE=D0=BC =D0=BC=
+=D0=B8=D1=80=D0=B5. =D0=92=D1=81=D0=B5 =D0=B4=D1=80=D1=83=D0=B3=D0=B8=D0=B5 =
+=D1=82=D0=BE=D0=B2=D0=B0=D1=80=D0=BD=D1=8B=D0=B5 =D0=B7=D0=BD=D0=B0=D0=BA=D0=
+=B8 =D1=8F=D0=B2=D0=BB=D1=8F=D1=8E=D1=82=D1=81=D1=8F =D1=81=D0=BE=D0=B1=D1=81=
+=D1=82=D0=B2=D0=B5=D0=BD=D0=BD=D0=BE=D1=81=D1=82=D1=8C=D1=8E =D1=81=D0=BE=D0=
+=BE=D1=82=D0=B2=D0=B5=D1=82=D1=81=D1=82=D0=B2=D1=83=D1=8E=D1=89=D0=B8=D1=85 =
+=D0=B2=D0=BB=D0=B0=D0=B4=D0=B5=D0=BB=D1=8C=D1=86=D0=B5=D0=B2.
+
+                    </p>
+
+                  </td>
+                </tr>
+                <!-- Element: *COPYRIGHT* End -->
+
+                <!-- Element: *ADDRESS* Start -->
+                <tr>
+                  <td align=3D"center" dir=3D"ltr" valign=3D"top" style=3D"fo=
+nt-family:'Inter', Arial, sans-serif;color:#595959;font-size:12px; line-heigh=
+t: 18px; letter-spacing: 2%; padding-bottom: 24px;" class=3D"t-pad-8 specialL=
+ink inter-regular400">
+                    Box 254, 2474 Walnut Street, Cary, <span style=3D"white-s=
+pace: nowrap;">North Carolina,</span> 27518 USA
+                  </td>
+                </tr>
+                <!-- Element: *ADDRESS* End -->
+
+                <!-- Element: *FOOTER LINKS* Start -->
+                <tr>
+                  <td align=3D"center" valign=3D"top" style=3D"font-family:'I=
+nter', Arial, sans-serif;color:#595959;font-size:12px; line-height: 18px; let=
+ter-spacing: 2%;" class=3D"inter-regular400">
+
+                    <p dir=3D"ltr" style=3D"text-align: center;  margin: 0; p=
+adding: 0; font-family: inherit; font-size: inherit; line-height: inherit;">
+
+                    <a style=3D"color:#157EAF; text-decoration:underline;" hr=
+ef=3D"https://www.epicgames.com/" target=3D"_blank">=D0=A3=D1=81=D0=BB=D0=BE=
+=D0=B2=D0=B8=D1=8F =D0=BE=D0=B1=D1=81=D0=BB=D1=83=D0=B6=D0=B8=D0=B2=D0=B0=D0=
+=BD=D0=B8=D1=8F</a>
+
+                    <span class=3D"m-hide">&nbsp;|&nbsp;</span>
+                    <span class=3D"coll"></span>
+
+                    <a style=3D"color:#157EAF; text-decoration:underline;" hr=
+ef=3D"https://www.epicgames.com/" target=3D"_blank">=D0=9F=D0=BE=D0=BB=D0=B8=
+=D1=82=D0=B8=D0=BA=D0=B0 =D0=BA=D0=BE=D0=BD=D1=84=D0=B8=D0=B4=D0=B5=D0=BD=D1=
+=86=D0=B8=D0=B0=D0=BB=D1=8C=D0=BD=D0=BE=D1=81=D1=82=D0=B8</a>
+
+                    &nbsp;|&nbsp;
+
+                    <a style=3D"color:#157EAF; text-decoration:underline;" hr=
+ef=3D"https://www.epicgames.com/" target=3D"_blank">=D0=9D=D1=83=D0=B6=D0=BD=
+=D0=B0 =D0=BF=D0=BE=D0=BC=D0=BE=D1=89=D1=8C?</a>
+
+                    </p>
+
+                  </td>
+                </tr>
+                <!-- Element: *FOOTER LINKS* End -->
+
+              </table>
+            </td>
+          </tr>
+          <!--[if !mso]><!-->
+          <tr height=3D"0" class=3D"gmailfix">
+            <td align=3D"center" height=3D"0">
+              <div class=3D"gmailfix" style=3D"Player-width:700px;white-space=
+:nowrap; font:15px courier; line-height:1px; background-color:#fffffe;">&nbsp=
+; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp=
+; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp=
+; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp;</div>
+            </td>
+          </tr>
+          <!--<![endif]-->
+          <!-- End of Footer -->
+					<!-- End of snippet insertion area -->
+				</table>
+			</td>
+		</tr>
+	</table>
+</body>
+</html>
