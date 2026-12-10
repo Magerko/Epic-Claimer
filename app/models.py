@@ -1,26 +1,32 @@
-"""Pydantic models for Epic order history and weekly promotions."""
+"""Pydantic models for Epic promotions and per-game claim results."""
 
-from typing import List
+from enum import Enum
 
-from pydantic import BaseModel, Field
-
-
-class OrderItem(BaseModel):
-    description: str
-    offerId: str
-    namespace: str
-
-
-class Order(BaseModel):
-    orderType: str
-    orderId: str
-    items: List[OrderItem] = Field(default_factory=list)
+from pydantic import BaseModel
 
 
 class PromotionGame(BaseModel):
     title: str
-    id: str
-    namespace: str
-    description: str
-    offerType: str
     url: str
+    id: str = ""
+    namespace: str = ""
+    description: str = ""
+    offerType: str = ""
+
+
+class ClaimStatus(str, Enum):
+    CLAIMED = "claimed"
+    OWNED = "owned"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+class ClaimResult(BaseModel):
+    title: str
+    url: str
+    status: ClaimStatus
+    detail: str = ""
+
+
+class NotLoggedInError(Exception):
+    """The browser context has no valid Epic session."""
