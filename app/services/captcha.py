@@ -103,14 +103,22 @@ def plural_attempts(n: int) -> str:
     return f"{n} попыток"
 
 
-class CaptchaRounds:
-    """One AgentV per page, used only for challenges that are actually on screen."""
+FAILED = (REJECTED, TIMEOUT, ERROR)
 
-    def __init__(self, page: Page, config, max_rounds: int):
+
+class CaptchaRounds:
+    """One AgentV per page, used only for challenges that are actually on screen.
+
+    The budget is failures in a row, not rounds: from a datacenter Epic asks at the e-mail,
+    the password and the 2FA step alike (cloud run 5), and a solved round or one that
+    vanished by itself costs nothing.
+    """
+
+    def __init__(self, page: Page, config, max_failures: int):
         self.page = page
         self.config = solver_config(config)
-        self.max_rounds = max_rounds
-        self.rounds = 0
+        self.max_failures = max_failures
+        self.failures = 0
         self.outcomes: list[str] = []
         self.last_error = ""
         self.agent: AgentV | None = None
@@ -121,7 +129,7 @@ class CaptchaRounds:
 
     @property
     def exhausted(self) -> bool:
-        return self.rounds >= self.max_rounds
+        return self.failures >= self.max_failures
 
     @property
     def total(self) -> int:
@@ -132,8 +140,8 @@ class CaptchaRounds:
         return self.outcomes.count(SOLVED)
 
     def new_page(self) -> None:
-        """A reloaded page is a fresh challenge session: its rounds are counted anew."""
-        self.rounds = 0
+        """A reloaded page is a fresh challenge session: its failures are counted anew."""
+        self.failures = 0
         if self.agent is not None:
             reset_solver_queues(self.agent)
 
@@ -164,9 +172,11 @@ class CaptchaRounds:
         clearly gone past the challenge."""
         if self.agent is None:
             self.attach()
-        self.rounds += 1
         dropped = reset_solver_queues(self.agent)
-        logger.info(f"Captcha round {self.rounds}/{self.max_rounds}")
+        logger.info(
+            f"Captcha round {self.total + 1} "
+            f"(failed in a row: {self.failures}/{self.max_failures})"
+        )
         if dropped:
             logger.debug(f"Dropped {dropped} stale solver item(s)")
 
@@ -190,7 +200,11 @@ class CaptchaRounds:
         if outcome != GONE:
             outcome = self._outcome_of(task)
         self.outcomes.append(outcome)
-        logger.info(f"Captcha round {self.rounds}: {outcome}")
+        if outcome == SOLVED:
+            self.failures = 0
+        elif outcome in FAILED:
+            self.failures += 1
+        logger.info(f"Captcha round {self.total}: {outcome}")
         return outcome
 
     def _outcome_of(self, task: asyncio.Task) -> str:
@@ -209,14 +223,3 @@ class CaptchaRounds:
         if signal == ChallengeSignal.EXECUTION_TIMEOUT:
             return TIMEOUT
         return REJECTED
-
-    def failure_text(self, gemini_reason: str | None = None) -> str:
-        """«капча не решена за 3 попытки: <why>»"""
-        why = gemini_reason
-        if not why:
-            last = next((o for o in reversed(self.outcomes) if o in OUTCOME_TEXT), None)
-            why = OUTCOME_TEXT.get(last, "")
-            if last == ERROR and self.last_error:
-                why = f"{why}: {self.last_error}"
-        text = f"капча не решена за {plural_attempts(self.rounds)}"
-        return f"{text}: {why}" if why else text

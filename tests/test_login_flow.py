@@ -20,6 +20,9 @@ from utils import strip_browser_logs
 
 STORE = "https://store.epicgames.com/en-US/"
 LOGIN = "https://www.epicgames.com/id/login?lang=en-US"
+MFA = "https://www.epicgames.com/id/login/mfa?lang=en-US"
+HOME = "https://www.epicgames.com/account/personal?lang=en-US&sessionInvalidated=true"
+VANISH = "vanish"
 
 
 class FastConfig:
@@ -40,8 +43,10 @@ class FakeEpic:
     def __init__(self, captcha_at=None, answers=(), stuck=False, refuse=0):
         self.url = LOGIN
         self.form = None if stuck else "email"
-        self.captcha_first = captcha_at
-        self.captcha_at = captcha_at
+        forms = (captcha_at,) if isinstance(captcha_at, str) else tuple(captcha_at or ())
+        self.captcha_first = forms
+        self.captcha_at = set(forms)
+        self.after_password = None
         self.captcha_shown = False
         self.answers = list(answers)
         self.after_captcha = None
@@ -57,18 +62,27 @@ class FakeEpic:
         self.actions.append(form)
         nxt = "password" if form == "email" else "done"
         self.banner = None
-        if self.dead or self.captcha_at == form:
+        if self.dead or form in self.captcha_at:
             # A dead form only ever leads to another challenge (cloud run 4).
             self.captcha_shown, self.form, self.after_captcha = True, None, nxt
-            self.captcha_at = None
+            self.captcha_at.discard(form)
         else:
             self._go(nxt)
 
     def _go(self, nxt):
-        if nxt == "done":
+        if callable(nxt):
+            self.form = None
+            nxt()
+        elif nxt == "done" and self.after_password:
+            self.form = None
+            self.after_password()
+        elif nxt == "done":
             self.form, self.url = None, STORE
         else:
             self.form = nxt
+
+    async def wait_for_timeout(self, ms):
+        return None
 
     def on_answer(self):
         pass
@@ -77,6 +91,9 @@ class FakeEpic:
         self.actions.append("captcha")
         self.on_answer()
         signal = self.answers.pop(0) if self.answers else ChallengeSignal.FAILURE
+        if signal == VANISH:
+            self.captcha_shown = False
+            return signal
         if signal == ChallengeSignal.SUCCESS:
             self.captcha_shown = False
             if self.dead or self.refuse:
@@ -91,7 +108,7 @@ class FakeEpic:
     async def goto(self, url, **kwargs):
         self.actions.append("reload")
         self.url, self.form, self.banner, self.dead = LOGIN, "email", None, False
-        self.captcha_shown, self.captcha_at = False, self.captcha_first
+        self.captcha_shown, self.captcha_at = False, set(self.captcha_first)
 
     # -- Playwright surface the code touches outside the patched helpers
     def remove_listener(self, event, handler):
@@ -106,7 +123,15 @@ class FakeAgent:
         self._task_handler = object()
 
     async def wait_for_challenge(self):
-        return self.epic.answer()
+        signal = self.epic.answer()
+        if signal == VANISH:
+            # The frame closes by itself and the solver is left waiting; when the round is
+            # called off, the challenge comes back, as it did on the 2FA step in cloud run 5.
+            try:
+                await asyncio.sleep(30)
+            finally:
+                self.epic.captcha_shown = True
+        return signal
 
 
 def make_auth(monkeypatch, epic, rounds=3):
@@ -165,7 +190,7 @@ def test_no_captcha(monkeypatch):
     auth = make_auth(monkeypatch, epic)
     run_flow(auth)
     assert epic.actions == ["email", "password"]
-    assert auth._captcha.rounds == 0
+    assert auth._captcha.total == 0
 
 
 def test_accepted_code_ends_sign_in_on_session_invalidated_page(monkeypatch):
@@ -285,13 +310,105 @@ def test_busy_before_a_round_is_not_blamed(monkeypatch):
     assert "hCaptcha не принял" in info.value.message
 
 
-def test_captcha_rounds_are_counted_per_page():
-    rounds = CaptchaRounds(FakeEpic(), FastConfig(), 3)
-    rounds.agent = FakeAgent(rounds.page)
-    rounds.rounds, rounds.outcomes = 3, ["solved", "rejected", "solved"]
+def test_only_failures_in_a_row_spend_the_budget():
+    epic = FakeEpic()
+    rounds = CaptchaRounds(epic, FastConfig(), 3)
+    rounds.agent = FakeAgent(epic)
+    epic.captcha_shown = True
+    epic.answers = [
+        ChallengeSignal.SUCCESS,
+        ChallengeSignal.SUCCESS,
+        ChallengeSignal.FAILURE,
+        ChallengeSignal.FAILURE,
+        ChallengeSignal.SUCCESS,
+        ChallengeSignal.FAILURE,
+        ChallengeSignal.FAILURE,
+    ]
+
+    async def play():
+        for _ in range(len(epic.answers)):
+            epic.captcha_shown = True
+            await rounds.solve()
+
+    asyncio.run(play())
+    assert rounds.total == 7 and rounds.solved == 3
+    assert rounds.failures == 2 and not rounds.exhausted
+    rounds.failures = 3
     assert rounds.exhausted
     rounds.new_page()
-    assert not rounds.exhausted and rounds.total == 3 and rounds.solved == 2
+    assert rounds.failures == 0 and rounds.total == 7
+
+
+def test_two_solved_rounds_then_2fa_with_a_vanishing_challenge(monkeypatch):
+    # Cloud run 5: captchas at the e-mail and the password were both accepted, then one
+    # opened and closed on the 2FA step and the old round counter ended the sign-in there.
+    epic = FakeEpic(
+        captcha_at=("email", "password"),
+        answers=[ChallengeSignal.SUCCESS, ChallengeSignal.SUCCESS, VANISH],
+    )
+    auth = make_auth(monkeypatch, epic)
+    monkeypatch.setattr(auth_mod, "CAPTCHA_GONE_AFTER", 0)
+    # Long enough for the round to notice the frame is gone before its own time runs out.
+    monkeypatch.setattr(FastConfig, "EXECUTION_TIMEOUT", 5)
+
+    def to_2fa():
+        epic.url = MFA
+        auth._login_error = {
+            "errorCode": "errors.com.epicgames.common.two_factor_authentication.required"
+        }
+
+    def code_accepted():
+        epic.url, auth._mfa_accepted = HOME, True
+
+    epic.after_password = to_2fa
+
+    async def complete_mfa(_submitted_at):
+        epic.actions.append("code")
+        auth._login_error = None
+        # The code goes in and Epic puts a challenge over the 2FA form.
+        epic.captcha_shown, epic.after_captcha = True, code_accepted
+        epic.answers.append(ChallengeSignal.SUCCESS)
+        failure = await auth._await_mfa_result()
+        assert failure is None
+
+    auth._complete_mfa = complete_mfa
+    run_flow(auth)
+    assert epic.actions == ["email", "captcha", "password", "captcha", "code", "captcha", "captcha"]
+    assert auth._captcha.outcomes == ["solved", "solved", "gone", "solved"]
+    assert auth._reloads == 0
+
+
+def test_challenge_over_the_2fa_form_is_not_taken_for_moved_on(monkeypatch):
+    epic = FakeEpic()
+    auth = make_auth(monkeypatch, epic)
+    epic.url, epic.captcha_shown = MFA, True
+
+    async def mfa_visible():
+        return True
+
+    auth._mfa_form_visible = mfa_visible
+    assert asyncio.run(auth._past_captcha()) is False
+
+
+def test_round_ceiling_per_attempt(monkeypatch):
+    epic = FakeEpic(captcha_at="email")
+    auth = make_auth(monkeypatch, epic)
+    auth._captcha.outcomes = ["solved"] * auth_mod.MAX_CAPTCHA_ROUNDS
+    epic.submit("email")
+    with pytest.raises(LoginFailure) as info:
+        run_flow(auth)
+    assert info.value.message.startswith(
+        f"Epic показал капчу {auth_mod.MAX_CAPTCHA_ROUNDS} раз за одну попытку входа"
+    )
+
+
+def test_solver_retry_error_on_503_counts_as_busy():
+    watch = GeminiErrorWatch()
+    watch.feed(
+        "ChallengeException - type=image_label_multi_select "
+        "err=RetryError(<Future at 0x7e97404e0f50 state=finished raised ServerError>)"
+    )
+    assert watch.busy_hits == 1
 
 
 def test_rejected_key_stops_at_once(monkeypatch):
