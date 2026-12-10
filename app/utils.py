@@ -29,6 +29,25 @@ _TELEGRAM_TOKEN = re.compile(r"(?<!\d)\d{6,12}:[A-Za-z0-9_-]{30,}")
 _GOOGLE_KEY = re.compile(r"\b(?:AIza[0-9A-Za-z_\-]{30,}|AQ\.[0-9A-Za-z_\-.]{20,})")
 
 
+LAUNCHER_ENV = "EPIC_CLAIMER_LAUNCHER"
+_DIRECT_COMMANDS = {
+    "check": "uv run app/deploy.py --check",
+    "login": "uv run app/deploy.py --login",
+}
+
+
+def launcher_command() -> str | None:
+    """How the user started us when it was the launcher ("start.bat", "bash start.sh")."""
+    return os.environ.get(LAUNCHER_ENV, "").strip() or None
+
+
+def command_hint(action: str) -> str | None:
+    """The command to suggest for check / login / setup, in the form the user can type."""
+    if launcher := launcher_command():
+        return f"{launcher} {action}"
+    return _DIRECT_COMMANDS.get(action)
+
+
 def mask_email(email: str | None) -> str:
     """ma***@gmail.com — enough to tell accounts apart in logs."""
     if not email:

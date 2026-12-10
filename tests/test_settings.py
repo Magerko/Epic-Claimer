@@ -7,6 +7,7 @@ from settings import (
     DEFAULT_GEMINI_MODEL,
     GEMINI_ROLE_FIELDS,
     EpicAccount,
+    ProxyError,
     env_files,
     load_settings,
     parse_proxy,
@@ -244,17 +245,117 @@ def test_only_email_without_password(clean_env):
     [
         (None, None),
         ("", None),
-        ("not a url", None),
+        ("   ", None),
         ("http://host:8080", {"server": "http://host:8080"}),
         (
             "socks5://user:p%40ss%3Aword@10.0.0.1:1080",
             {"server": "socks5://10.0.0.1:1080", "username": "user", "password": "p@ss:word"},
         ),
         ("//host:3128", {"server": "http://host:3128"}),
+        ("123.45.67.89:8080", {"server": "http://123.45.67.89:8080"}),
+        ("localhost:8080", {"server": "http://localhost:8080"}),
+        (
+            "user:pw@host:3128",
+            {"server": "http://host:3128", "username": "user", "password": "pw"},
+        ),
+        ("HTTP://Proxy.Example.com:3128/", {"server": "http://proxy.example.com:3128"}),
+        ("http://[::1]:3128", {"server": "http://[::1]:3128"}),
     ],
 )
 def test_parse_proxy(raw, expected):
     assert parse_proxy(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw, reason",
+    [
+        ("not a proxy", "недопустимые символы"),
+        ("http://:80", "не указан адрес"),
+        ("http://u:Hunter2-secret@host:99999", "порт"),
+        ("http://u:Hunter2-secret@host:0", "порт"),
+        ("http://u:Hunter2-secret@host:abc", "порт"),
+        ("http://u:Hunter2-secret@[::1", "IPv6"),
+        ("ftp://host:21", "схема"),
+        ("http://host:3128/path?x=1", "пути"),
+    ],
+)
+def test_parse_proxy_rejects(raw, reason):
+    with pytest.raises(ProxyError, match=reason) as info:
+        parse_proxy(raw)
+    assert "Hunter2" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["123.45.67.89:8080", "user:pw@host:3128", "localhost:8080"],
+)
+def test_bare_proxy_is_used_not_ignored(clean_env, raw):
+    clean_env.setenv("EPIC_EMAIL", "a@x.com")
+    clean_env.setenv("EPIC_PASSWORD", "1")
+    clean_env.setenv("EPIC_PROXY", raw)
+    s = load_settings([])
+    assert s.proxy_for(s.accounts[0])["server"].startswith("http://")
+
+
+@pytest.mark.parametrize(
+    "raw, reason",
+    [
+        ("not a proxy", "недопустимые символы"),
+        ("http://:80", "не указан адрес"),
+        ("http://u:Hunter2-secret@host:99999", "порт должен быть числом от 1 до 65535"),
+        ("http://u:Hunter2-secret@[::1", "IPv6"),
+    ],
+)
+def test_bad_epic_proxy_is_a_config_error(clean_env, raw, reason):
+    clean_env.setenv("EPIC_EMAIL", "a@x.com")
+    clean_env.setenv("EPIC_PASSWORD", "1")
+    clean_env.setenv("EPIC_PROXY", raw)
+    with pytest.raises(settings_module.ConfigError) as info:
+        load_settings([])
+    (line,) = info.value.lines
+    assert line.startswith("EPIC_PROXY: неверный прокси — ") and reason in line
+    assert "host:3128" in line  # the format example
+    assert "Hunter2" not in line
+
+
+def test_bad_account_proxy_names_the_field(clean_env):
+    clean_env.setenv(
+        "EPIC_ACCOUNTS",
+        '[{"email":"a@x.com","password":"1"},'
+        '{"email":"b@x.com","password":"2","proxy":"u:Hunter2-secret@host:99999"}]',
+    )
+    s = load_settings([])
+    problems = s.problems(need_gemini=False)
+    assert len(problems) == 1
+    assert problems[0].startswith("EPIC_ACCOUNTS[1].proxy: неверный прокси — порт")
+    assert "Hunter2" not in problems[0]
+
+
+@pytest.mark.parametrize(
+    "name, value, expected",
+    [
+        ("TASK_TIMEOUT_SECONDS", "5", "TASK_TIMEOUT_SECONDS: должно быть числом не меньше 60"),
+        ("TASK_TIMEOUT_SECONDS", "90.5", "TASK_TIMEOUT_SECONDS: ожидается целое число"),
+        ("HEADLESS", "maybe", "HEADLESS: ожидается логическое значение: true или false"),
+        ("MAIL_IMAP_PORT", "imap", "MAIL_IMAP_PORT: ожидается целое число"),
+    ],
+)
+def test_settings_errors_are_russian(clean_env, name, value, expected):
+    clean_env.setenv(name, value)
+    with pytest.raises(settings_module.ConfigError) as info:
+        load_settings([])
+    assert info.value.lines == [expected]
+
+
+def test_unknown_error_kind_has_a_readable_fallback():
+    from settings import _explain_error_kind
+
+    assert _explain_error_kind("weird_kind", {}) == (
+        "недопустимое значение (код проверки: weird_kind)"
+    )
+    assert _explain_error_kind("value_error", {"error": ValueError("Hunter2")}) == (
+        "недопустимое значение (код проверки: value_error)"
+    )
 
 
 def test_account_rejects_unknown_fields():

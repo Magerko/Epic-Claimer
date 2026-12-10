@@ -43,7 +43,15 @@ from settings import (
     EpicSettings,
     env_files,
 )
-from utils import init_log, mask_email, prune_old_files, redact, short_error
+from utils import (
+    command_hint,
+    init_log,
+    launcher_command,
+    mask_email,
+    prune_old_files,
+    redact,
+    short_error,
+)
 
 EXIT_OK, EXIT_FAILED, EXIT_CONFIG = 0, 1, 2
 
@@ -174,11 +182,39 @@ def browser_install_state() -> tuple[str | None, bool]:
     return version, complete
 
 
+def download_geoip(deadline: float) -> None:
+    """Camoufox's GeoIP base (country by proxy IP), fetched without camoufox's tqdm bar:
+    the bar went to the console of `--fetch-browser` and the launcher as a wall of updates."""
+    from camoufox.locale import MMDB_FILE, MMDB_REPO, MaxMindDownloader
+
+    import requests
+
+    url = MaxMindDownloader(MMDB_REPO).get_asset()
+    logger.info("Downloading the GeoIP database")
+    target = Path(MMDB_FILE)
+    partial = target.with_name(target.name + ".part")
+    try:
+        with requests.get(url, stream=True, timeout=DOWNLOAD_NETWORK_TIMEOUT) as resp:
+            resp.raise_for_status()
+            with partial.open("wb") as f:
+                for chunk in resp.iter_content(1 << 20):
+                    if time.monotonic() > deadline:
+                        raise BrowserProblem(
+                            f"загрузка браузера не уложилась в {BROWSER_DOWNLOAD_TIMEOUT // 60} мин"
+                        )
+                    f.write(chunk)
+        os.replace(partial, target)
+    finally:
+        with suppress(OSError):
+            partial.unlink()
+    logger.info("GeoIP database ready")
+
+
 def fetch_pinned_browser() -> str:
     """Install the pinned Camoufox build (plus GeoIP base and default add-ons)."""
     from camoufox import pkgman
     from camoufox.addons import DefaultAddons, maybe_download_addons
-    from camoufox.locale import ALLOW_GEOIP, download_mmdb
+    from camoufox.locale import ALLOW_GEOIP
 
     import requests
 
@@ -224,7 +260,7 @@ def fetch_pinned_browser() -> str:
     try:
         fetcher.install()
         if ALLOW_GEOIP:
-            download_mmdb()
+            download_geoip(deadline)
         maybe_download_addons(list(DefaultAddons))
     finally:
         requests.get = plain_get
@@ -744,7 +780,9 @@ def print_config_problems(problems: List[str]) -> None:
         print(f"  • {redact(p)}", file=sys.stderr)
     where = ", ".join(found) if found else "файлы .env не найдены, только переменные окружения"
     print(f"Настройки читаются из: {where}", file=sys.stderr)
-    print("Проверить всё сразу: uv run app/deploy.py --check", file=sys.stderr)
+    if launcher_command():
+        print(f"Исправить настройки: {command_hint('setup')}", file=sys.stderr)
+    print(f"Проверить всё сразу: {command_hint('check')}", file=sys.stderr)
 
 
 async def serve(skip_first_run: bool) -> int:
@@ -965,12 +1003,14 @@ async def _probe_gemini(api_key: str, model: str) -> tuple[str, str]:
 
 async def run_check() -> int:
     s = _settings()
-    failed = False
+    failed = config_failed = False
+    launcher = launcher_command()
 
-    def line(ok: bool | str | None, text: str):
-        nonlocal failed
+    def line(ok: bool | str | None, text: str, *, config: bool = False):
+        nonlocal failed, config_failed
         icon = {True: "✅", False: "❌", None: "➖", "warn": "⚠️"}[ok]
         failed = failed or ok is False
+        config_failed = config_failed or (config and ok is False)
         print(f"{icon} {redact(text)}", flush=True)
 
     print("Epic-Claimer — проверка настроек\n")
@@ -983,9 +1023,11 @@ async def run_check() -> int:
     for item in s.replaced_models:
         line(None, f"Устаревшая модель проигнорирована: {item} → {s.GEMINI_MODEL}")
 
-    problems = s.problems(need_gemini=False, need_schedule=s.ENABLE_APSCHEDULER)
+    # Under the launcher the OS scheduler runs `--once`, so CRON_SCHEDULE is never used.
+    builtin_schedule = s.ENABLE_APSCHEDULER and not launcher
+    problems = s.problems(need_gemini=False, need_schedule=builtin_schedule)
     for p in problems:
-        line(False, p)
+        line(False, p, config=True)
     if s.accounts:
         line(
             True, f"Аккаунтов: {len(s.accounts)} ({', '.join(a.masked_email for a in s.accounts)})"
@@ -994,7 +1036,9 @@ async def run_check() -> int:
         if p := s.proxy_for(a):
             line(None, f"{a.masked_email}: прокси {p['server']}")
 
-    if s.ENABLE_APSCHEDULER and not s.cron_error():
+    if launcher:
+        line(None, f"Расписание задаёт автозапуск — состояние: {launcher} autostart status")
+    elif s.ENABLE_APSCHEDULER and not s.cron_error():
         from apscheduler.triggers.cron import CronTrigger
 
         trigger = CronTrigger.from_crontab(s.CRON_SCHEDULE, timezone=s.SCHEDULE_TIMEZONE)
@@ -1008,7 +1052,7 @@ async def run_check() -> int:
 
     key = s.GEMINI_API_KEY.get_secret_value()
     if not key:
-        line(False, "GEMINI_API_KEY не задан — https://aistudio.google.com/app/apikey")
+        line(False, "GEMINI_API_KEY не задан — https://aistudio.google.com/app/apikey", config=True)
     else:
         from services.captcha import enable_thinking
 
@@ -1104,6 +1148,11 @@ async def run_check() -> int:
         line(False, f"Не удалось получить список раздач Epic: {short_error(err, 200)}")
 
     print()
+    if config_failed:
+        print("Итог: ошибка в настройках (❌ выше)")
+        if launcher:
+            print(f"Исправить настройки: {command_hint('setup')}")
+        return EXIT_CONFIG
     print("Итог: всё в порядке" if not failed else "Итог: есть проблемы (❌ выше)")
     return EXIT_FAILED if failed else EXIT_OK
 
@@ -1148,6 +1197,11 @@ def main(argv: List[str] | None = None) -> int:
 
     # Runs at image build time, before any .env exists, so it needs no settings at all.
     if args.fetch_browser:
+        print(
+            "Скачиваю браузер Camoufox, базу GeoIP (страна по IP прокси) и дополнения — "
+            "это несколько минут…",
+            flush=True,
+        )
         try:
             version = fetch_pinned_browser()
         except Exception as err:

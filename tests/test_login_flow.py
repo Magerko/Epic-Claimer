@@ -141,6 +141,33 @@ def test_no_captcha(monkeypatch):
     assert auth._captcha.rounds == 0
 
 
+def test_accepted_code_ends_sign_in_on_session_invalidated_page(monkeypatch):
+    # Live run 2026-12-10: after the e-mail code Epic returned to the ?sessionInvalidated=true
+    # page the flow started from, and the loop waited out its idle timeout there.
+    epic = FakeEpic()
+    auth = make_auth(monkeypatch, epic)
+    home = "https://www.epicgames.com/account/personal?lang=en-US&sessionInvalidated=true"
+
+    def submit_password():
+        epic.actions.append("password")
+        epic.form, epic.url = None, "https://www.epicgames.com/id/login/mfa?lang=en-US"
+        auth._login_error = {
+            "errorCode": "errors.com.epicgames.common.two_factor_authentication.required"
+        }
+
+    async def complete_mfa(_submitted_at):
+        epic.actions.append("code")
+        auth._login_error, auth._mfa_accepted, epic.url = None, True, home
+
+    async def submit():
+        submit_password()
+
+    auth._submit_password = submit
+    auth._complete_mfa = complete_mfa
+    run_flow(auth)
+    assert epic.actions == ["email", "password", "code"]
+
+
 def test_captcha_before_password(monkeypatch):
     # From datacenter addresses Epic shows "One more step" right after the e-mail.
     epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.SUCCESS])

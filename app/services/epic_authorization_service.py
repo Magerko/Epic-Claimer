@@ -20,7 +20,7 @@ from services import captcha
 from services.captcha import CaptchaRounds, challenge_visible
 from services.mfa import MfaError, fresh_totp_code, wait_for_mail_code
 from settings import SCREENSHOTS_DIR, EpicAccount, settings
-from utils import redact, short_error
+from utils import command_hint, redact, short_error
 
 URL_CLAIM = "https://store.epicgames.com/en-US/free-games"
 URL_LOGIN_POINT = (
@@ -65,6 +65,63 @@ MFA_SUBMIT_SELECTORS = (
     "#continue",
     "button#submit",
 )
+EMAIL_SUBMIT_SELECTORS = ("#continue", 'form button[type="submit"]')
+PASSWORD_SUBMIT_SELECTORS = ("#sign-in", 'form button[type="submit"]')
+
+STEP_NAMES = {
+    "start": "открытие страницы входа",
+    "loading": "загрузка страницы",
+    "email": "ввод почты",
+    "password": "ввод пароля",
+    "captcha": "капча",
+    "mfa": "код подтверждения",
+    "error": "ответ Epic на вход",
+    "success": "вход выполнен",
+}
+
+# Playwright's is_visible() is true for anything with a box, and Epic's e-mail step carries
+# a password input for autofill parked at left:-9999px, 1x1, opacity 0. "Shown" here means
+# a person could actually see and use it.
+SHOWN_JS = """(el, needEditable) => {
+  const r = el.getBoundingClientRect();
+  if (r.width < 4 || r.height < 4 || r.right <= 0 || r.bottom <= 0) return false;
+  for (let e = el; e; e = e.parentElement) {
+    const s = getComputedStyle(e);
+    if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return false;
+    if (parseFloat(s.opacity) < 0.1) return false;
+  }
+  if (needEditable && (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true'))
+    return false;
+  return true;
+}"""
+SHOWN_SCAN_LIMIT = 5
+
+
+async def form_step(page: Page, ready=None) -> str:
+    """ "password", "email" or "loading" for the sign-in form as a person sees it."""
+
+    async def shown_editable(selector: str) -> bool:
+        return await first_shown(page, (selector,), editable=True) is not None
+
+    ready = ready or shown_editable
+    if await ready("#password"):
+        return "password"
+    if await ready("#email"):
+        return "email"
+    return "loading"
+
+
+async def first_shown(page: Page, selectors, *, editable: bool = False):
+    """The first element matching any selector that a person would see (and could type in)."""
+    for selector in selectors:
+        loc = page.locator(selector)
+        with suppress(Exception):
+            count = min(await loc.count(), SHOWN_SCAN_LIMIT)
+            for i in range(count):
+                item = loc.nth(i)
+                if await item.evaluate(SHOWN_JS, editable, timeout=1000):
+                    return item
+    return None
 
 
 GEMINI_BUSY_MESSAGE = (
@@ -73,7 +130,7 @@ GEMINI_BUSY_MESSAGE = (
 )
 GEMINI_QUOTA_MESSAGE = (
     "исчерпана квота Gemini (429 RESOURCE_EXHAUSTED) — подождите сутки, смените модель "
-    "(GEMINI_MODEL) или войдите вручную: deploy.py --login"
+    f"(GEMINI_MODEL) или войдите вручную: {command_hint('login')}"
 )
 
 _GEMINI_KEY = re.compile(
@@ -125,7 +182,7 @@ LOGIN_MESSAGES = {
     LoginReason.MFA_NOT_CONFIGURED: (
         "Epic запросил код двухэтапной проверки (2FA), но способ его получения не настроен: "
         "задайте MAIL_APP_PASSWORD (код из письма) или EPIC_TOTP_SECRET (приложение-"
-        "аутентификатор), либо войдите вручную: deploy.py --login"
+        f"аутентификатор), либо войдите вручную: {command_hint('login')}"
     ),
     LoginReason.MFA_FAILED: "не удалось пройти двухэтапную проверку (2FA)",
     LoginReason.TIMEOUT: "вход не завершился вовремя",
@@ -309,6 +366,7 @@ class EpicAuthorization:
         self._accepted_at: float | None = None
         self._analytics_at: float | None = None
         self._submits: dict[str, list[float]] = {}
+        self._step = "start"
         self._captcha_finished_at = 0.0
         self._captcha_hidden_at: float | None = None
         self._captcha: CaptchaRounds | None = None
@@ -398,23 +456,15 @@ class EpicAuthorization:
         await self._save_snapshot(tag)
 
     async def _first_visible(self, selectors, timeout: float = 0.3):
-        for selector in selectors:
-            loc = self.page.locator(selector).first
-            with suppress(Exception):
-                if await loc.is_visible(timeout=timeout * 1000):
-                    return loc
-        return None
+        return await first_shown(self.page, selectors)
 
     async def _mfa_form_visible(self) -> bool:
         if "/id/login/mfa" in self.page.url:
             return True
-        return await self._first_visible(MFA_INPUT_SELECTORS[:2]) is not None
+        return await first_shown(self.page, MFA_INPUT_SELECTORS[:2], editable=True) is not None
 
     async def _editable(self, selector: str) -> bool:
-        loc = self.page.locator(selector).first
-        with suppress(Exception):
-            return await loc.is_visible() and await loc.is_editable()
-        return False
+        return await first_shown(self.page, (selector,), editable=True) is not None
 
     async def _login_state(self) -> str:
         """What the sign-in page wants from me right now.
@@ -428,6 +478,10 @@ class EpicAuthorization:
         if await self._mfa_form_visible():
             return "mfa"
         if login_page_left(self.page.url):
+            return "success"
+        if self._mfa_accepted and "/id/login" not in self.page.url:
+            # Epic sends a fresh sign-in back to the ?sessionInvalidated=true page it started
+            # from, which login_page_left() rightly distrusts; the accepted code settles it.
             return "success"
         now = time.monotonic()
         if self._password_accepted:
@@ -443,11 +497,7 @@ class EpicAuthorization:
             self._analytics_at = self._analytics_at or now
             if now - self._analytics_at > SUCCESS_GRACE_ANALYTICS:
                 return "success"
-        if await self._editable("#password"):
-            return "password"
-        if await self._editable("#email"):
-            return "email"
-        return "loading"
+        return await form_step(self.page, self._editable)
 
     def _may_submit(self, form: str) -> bool:
         sent = self._submits.get(form, [])
@@ -457,17 +507,33 @@ class EpicAuthorization:
         quiet_since = max(sent[-1], self._captcha_finished_at)
         return len(sent) < MAX_SUBMITS and now - quiet_since > RESUBMIT_AFTER
 
+    async def _press_submit(self, selectors) -> None:
+        button = await first_shown(self.page, selectors)
+        if button is None:
+            # The form is there but its button is not: Enter submits it all the same.
+            await self.page.keyboard.press("Enter")
+            return
+        await button.click(timeout=10000)
+
     async def _submit_email(self) -> None:
-        field = self.page.locator("#email").first
+        field = await first_shown(self.page, ("#email",), editable=True)
+        if field is None:
+            return
         await field.clear()
         await field.type(self.account.email)
-        await self.page.click("#continue", timeout=10000)
+        await self._press_submit(EMAIL_SUBMIT_SELECTORS)
 
     async def _submit_password(self) -> None:
-        field = self.page.locator("#password").first
+        # Some layouts ask for both on one form; an editable e-mail is filled in first.
+        if email := await first_shown(self.page, ("#email",), editable=True):
+            await email.clear()
+            await email.type(self.account.email)
+        field = await first_shown(self.page, ("#password",), editable=True)
+        if field is None:
+            return
         await field.clear()
         await field.type(self.account.password.get_secret_value())
-        await self.page.click("#sign-in", timeout=10000)
+        await self._press_submit(PASSWORD_SUBMIT_SELECTORS)
 
     async def _past_captcha(self) -> bool:
         if self._login_error or login_page_left(self.page.url):
@@ -513,6 +579,7 @@ class EpicAuthorization:
 
         while True:
             state = await self._login_state()
+            self._step = state
             now = time.monotonic()
             if state != last_state:
                 logger.debug(f"Sign-in state: {state} ({url_for_log(self.page.url)})")
@@ -688,6 +755,7 @@ class EpicAuthorization:
         self._accepted_at = None
         self._analytics_at = None
         self._submits = {}
+        self._step = "start"
         self._captcha_finished_at = 0.0
         while not self._is_login_success_signal.empty():
             self._is_login_success_signal.get_nowait()
@@ -711,12 +779,12 @@ class EpicAuthorization:
                 raise
             except Exception as err:
                 await self._save_snapshot("login-error")
-                first = short_error(err, 160).splitlines()[0]
-                logger.debug(f"Login crashed: {first}")
+                logger.debug(f"Login crashed at step {self._step}: {short_error(err, 500)}")
+                where = f"шаг: {STEP_NAMES.get(self._step, self._step)}"
                 if isinstance(err, PlaywrightTimeoutError):
-                    detail = f"страница Epic не ответила вовремя ({first})"
+                    detail = f"страница Epic не ответила вовремя ({where})"
                 else:
-                    detail = first
+                    detail = f"сбой на странице входа ({type(err).__name__}, {where}), подробности в логе"
                 raise LoginFailure(LoginReason.UNKNOWN, detail) from None
             finally:
                 self._captcha.detach()

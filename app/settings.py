@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Sequence
@@ -123,6 +125,11 @@ class EpicAccount(BaseModel):
     def _mail_password(cls, v):
         return _strip_spaces(v)
 
+    @field_validator("proxy")
+    @classmethod
+    def _proxy(cls, v):
+        return _check_proxy(v)
+
     @property
     def masked_email(self) -> str:
         return mask_email(self.email)
@@ -140,24 +147,66 @@ class MailConfig:
         return mask_email(self.user)
 
 
+PROXY_SCHEMES = ("http", "https", "socks5", "socks4")
+PROXY_FORMAT = "формат: http://user:pass@host:3128, host:3128 или socks5://host:1080"
+_HOSTNAME = re.compile(r"[a-z0-9](?:[a-z0-9_.\-]*[a-z0-9])?")
+
+
+class ProxyError(ValueError):
+    """Why a proxy value is unusable. Never quotes the value: it may hold a password."""
+
+
 def parse_proxy(raw: str | None) -> dict | None:
+    """Playwright proxy dict, None when no proxy is set; ProxyError when it can't be used.
+
+    A bare host:port or user:pass@host:port means http://, which is how most proxy shops
+    hand them out. Anything else unparseable is an error, never "no proxy": silently going
+    direct would sign in from the user's real IP.
+    """
+    raw = (raw or "").strip()
     if not raw:
         return None
+    text = raw if "://" in raw else f"http://{raw.removeprefix('//')}"
+    try:
+        parsed = urlparse(text)
+        host = parsed.hostname or ""
+        port = parsed.port
+    except ValueError as err:
+        if "IPv6" in str(err):
+            raise ProxyError("неверный IPv6-адрес (не закрыта квадратная скобка?)") from None
+        raise ProxyError("порт должен быть числом от 1 до 65535") from None
+    scheme = parsed.scheme.lower()
+    if scheme not in PROXY_SCHEMES:
+        raise ProxyError(f"неподдерживаемая схема — нужна одна из: {', '.join(PROXY_SCHEMES)}")
+    if not host:
+        raise ProxyError("не указан адрес сервера")
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise ProxyError("неверный IPv6-адрес") from None
+        host = f"[{host}]"
+    elif not _HOSTNAME.fullmatch(host):
+        raise ProxyError("в адресе сервера недопустимые символы (пробел, лишний знак?)")
+    if port == 0:
+        raise ProxyError("порт должен быть числом от 1 до 65535")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ProxyError("после host:port не должно быть пути или параметров")
 
-    parsed = urlparse(raw.strip())
-    if not parsed.hostname:
-        return None
-
-    server = f"{parsed.scheme or 'http'}://{parsed.hostname}"
-    if parsed.port:
-        server = f"{server}:{parsed.port}"
-
+    server = f"{scheme}://{host}" + (f":{port}" if port else "")
     proxy = {"server": server}
     if parsed.username:
         proxy["username"] = unquote(parsed.username)
     if parsed.password:
         proxy["password"] = unquote(parsed.password)
     return proxy
+
+
+def _check_proxy(v):
+    if isinstance(v, str):
+        v = v.strip() or None
+    parse_proxy(v)
+    return v
 
 
 # Kept for callers that still use the old private name.
@@ -167,26 +216,62 @@ _parse_proxy = parse_proxy
 def describe_validation_error(err: ValidationError, prefix: str = "") -> List[str]:
     """Field path and error kind only: pydantic would otherwise echo the input, passwords included."""
     lines = []
-    for e in err.errors(include_input=False, include_url=False, include_context=False):
+    for e in err.errors(include_input=False, include_url=False):
         loc = prefix + "".join(f"[{p}]" if isinstance(p, int) else f".{p}" for p in e["loc"])
-        loc = loc.lstrip(".") or "?"
-        kind = e.get("type", "")
-        human = {
-            "missing": "обязательное поле не задано",
-            "extra_forbidden": "неизвестное поле (опечатка в названии?)",
-            "bool_parsing": "ожидается true или false",
-            "bool_type": "ожидается true или false",
-            "int_parsing": "ожидается целое число",
-            "int_type": "ожидается целое число",
-            "float_parsing": "ожидается число",
-            "string_type": "ожидается строка",
-            "list_type": "ожидается JSON-массив [...]",
-            "model_type": "ожидается JSON-объект {...}",
-            "model_attributes_type": "ожидается JSON-объект {...}",
-            "json_invalid": "битый JSON",
-        }.get(kind, kind)
-        lines.append(f"{loc}: {human}")
+        loc = loc.lstrip(".") or "настройки"
+        lines.append(f"{loc}: {_explain_error_kind(e.get('type', ''), e.get('ctx') or {})}")
     return lines
+
+
+_ERROR_TEXTS = {
+    "missing": "обязательное поле не задано",
+    "extra_forbidden": "неизвестное поле (опечатка в названии?)",
+    "bool_parsing": "ожидается логическое значение: true или false",
+    "bool_type": "ожидается логическое значение: true или false",
+    "int_parsing": "ожидается целое число",
+    "int_type": "ожидается целое число",
+    "int_from_float": "ожидается целое число, без дробной части",
+    "float_parsing": "ожидается число",
+    "float_type": "ожидается число",
+    "string_type": "ожидается строка",
+    "list_type": "ожидается JSON-массив [...]",
+    "dict_type": "ожидается JSON-объект {...}",
+    "model_type": "ожидается JSON-объект {...}",
+    "model_attributes_type": "ожидается JSON-объект {...}",
+    "json_invalid": "неверный JSON (проверьте кавычки, запятые и скобки)",
+    "json_type": "ожидается текст в формате JSON",
+    "url_parsing": "неверный адрес (URL)",
+    "url_scheme": "неверный адрес (URL): неподдерживаемая схема",
+    "path_type": "ожидается путь к файлу или каталогу",
+    "string_pattern_mismatch": "значение не подходит под нужный формат",
+}
+
+# Only bounds and the allowed values come from the schema; everything else in ctx may echo
+# the user's input, so it never reaches the message.
+_BOUND_TEXTS = {
+    "greater_than_equal": ("ge", "должно быть числом не меньше {}"),
+    "greater_than": ("gt", "должно быть числом больше {}"),
+    "less_than_equal": ("le", "должно быть числом не больше {}"),
+    "less_than": ("lt", "должно быть числом меньше {}"),
+    "string_too_short": ("min_length", "слишком короткое значение (минимум {} симв.)"),
+    "string_too_long": ("max_length", "слишком длинное значение (максимум {} симв.)"),
+    "too_short": ("min_length", "слишком мало элементов (минимум {})"),
+    "too_long": ("max_length", "слишком много элементов (максимум {})"),
+    "enum": ("expected", "допустимые значения: {}"),
+    "literal_error": ("expected", "допустимые значения: {}"),
+}
+
+
+def _explain_error_kind(kind: str, ctx: dict) -> str:
+    if kind in _ERROR_TEXTS:
+        return _ERROR_TEXTS[kind]
+    if kind in _BOUND_TEXTS:
+        key, text = _BOUND_TEXTS[kind]
+        if key in ctx:
+            return text.format(ctx[key])
+    if kind == "value_error" and isinstance(ctx.get("error"), ProxyError):
+        return f"неверный прокси — {ctx['error']}; {PROXY_FORMAT}"
+    return f"недопустимое значение (код проверки: {kind or 'неизвестен'})"
 
 
 class EpicSettings(AgentConfig):
@@ -288,6 +373,11 @@ class EpicSettings(AgentConfig):
         if isinstance(v, str):
             return normalize_totp_secret(v) or None
         return v
+
+    @field_validator("EPIC_PROXY")
+    @classmethod
+    def _proxy(cls, v):
+        return _check_proxy(v)
 
     @field_validator("TELEGRAM_CHAT_ID", mode="before")
     @classmethod
