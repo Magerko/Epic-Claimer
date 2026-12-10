@@ -257,6 +257,7 @@ def test_record_video_reaches_browser_options(make_settings, monkeypatch, tmp_pa
     monkeypatch.setattr(deploy, "RECORD_DIR", tmp_path / "record")
     monkeypatch.setattr(deploy, "LAST_RUN_FILE", tmp_path / "last_run.json")
     monkeypatch.setattr(deploy, "ensure_browser", lambda: None)
+    monkeypatch.setattr(deploy, "ensure_ffmpeg", lambda: tmp_path / "ffmpeg")
 
     async def no_publish(report):
         return None
@@ -279,6 +280,139 @@ def test_record_video_reaches_browser_options(make_settings, monkeypatch, tmp_pa
     run_dir = options["record_video_dir"]
     assert os.path.dirname(run_dir) == str(tmp_path / "record") and os.path.isdir(run_dir)
     assert options["record_video_size"] == {"width": 1920, "height": 1080}
+
+
+@pytest.fixture
+def pw_dir(monkeypatch, tmp_path):
+    root = tmp_path / "ms-playwright"
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(root))
+    return root
+
+
+def test_ffmpeg_path_follows_playwright_registry(pw_dir):
+    import json
+    from pathlib import Path
+
+    import playwright
+
+    browsers_json = Path(playwright.__file__).parent / "driver" / "package" / "browsers.json"
+    browsers = json.loads(browsers_json.read_text("utf-8"))
+    revision = next(b["revision"] for b in browsers["browsers"] if b["name"] == "ffmpeg")
+    path = deploy.ffmpeg_candidates()[0]
+    assert path.parent == pw_dir / f"ffmpeg-{revision}"
+    assert path.name in {"ffmpeg-win64.exe", "ffmpeg-mac", "ffmpeg-linux"}
+    assert deploy.find_ffmpeg() is None
+
+
+def test_ffmpeg_present_needs_no_install(pw_dir, monkeypatch):
+    exe = deploy.ffmpeg_candidates()[0]
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"x")
+    monkeypatch.setattr(deploy, "run_ffmpeg_install", pytest.fail)
+    assert deploy.ensure_ffmpeg() == exe
+
+
+def test_ffmpeg_missing_gets_installed(pw_dir, monkeypatch):
+    calls = []
+
+    def fake_install(timeout):
+        calls.append(timeout)
+        exe = deploy.ffmpeg_candidates()[0]
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"x")
+        return 0, "ffmpeg downloaded"
+
+    monkeypatch.setattr(deploy, "run_ffmpeg_install", fake_install)
+    assert deploy.ensure_ffmpeg() == deploy.ffmpeg_candidates()[0]
+    assert calls == [deploy.FFMPEG_INSTALL_TIMEOUT]
+
+
+@pytest.mark.parametrize(
+    "outcome, expected",
+    [
+        (
+            (
+                1,
+                "Downloading FFmpeg\n\x1b[2mError: getaddrinfo ENOTFOUND cdn.playwright.dev\x1b[22m\n"
+                "    at TCPConnectWrap.afterConnect (node:net:2083:16)\n"
+                "Error: Download failure, code=1\n    at ChildProcess.emit (node:events:514:28)",
+            ),
+            r"кодом 1: Error: getaddrinfo ENOTFOUND cdn\.playwright\.dev$",
+        ),
+        ((0, "done"), "не найден"),
+        ("timeout", "не скачался за 5 мин"),
+        ("oserror", "не удалось запустить"),
+    ],
+)
+def test_ffmpeg_install_failure_is_explained(pw_dir, monkeypatch, outcome, expected):
+    import subprocess
+
+    def fake_install(timeout):
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired("playwright", timeout)
+        if outcome == "oserror":
+            raise OSError("no python")
+        return outcome
+
+    monkeypatch.setattr(deploy, "run_ffmpeg_install", fake_install)
+    with pytest.raises(deploy.FfmpegProblem, match=expected):
+        deploy.ensure_ffmpeg()
+
+
+def test_failed_ffmpeg_install_turns_recording_off(make_settings, monkeypatch, tmp_path):
+    from notify import format_report_markdown, format_report_text
+
+    make_settings(
+        EPIC_EMAIL="a@x.com", EPIC_PASSWORD="pw", GEMINI_API_KEY="k" * 39, RECORD_VIDEO="true"
+    )
+    monkeypatch.setattr(settings_module, "USER_DATA_DIR", tmp_path / "user_data")
+    monkeypatch.setattr(deploy, "RECORD_DIR", tmp_path / "record")
+    monkeypatch.setattr(deploy, "LAST_RUN_FILE", tmp_path / "last_run.json")
+    monkeypatch.setattr(deploy, "ensure_browser", lambda: None)
+
+    def no_ffmpeg():
+        raise deploy.FfmpegProblem("установка ffmpeg завершилась с кодом 1: offline")
+
+    monkeypatch.setattr(deploy, "ensure_ffmpeg", no_ffmpeg)
+
+    async def no_publish(report):
+        return None
+
+    monkeypatch.setattr(deploy, "publish_report", no_publish)
+    seen = []
+
+    async def fake_process(account, headless, record_dir=None):
+        seen.append(deploy.browser_options(account, headless, record_dir))
+        return deploy.AccountReport(email=account.masked_email, logged_in=True)
+
+    monkeypatch.setattr(deploy, "process_account", fake_process)
+    report = asyncio.run(deploy.run_all_accounts())
+
+    assert len(seen) == 1 and "record_video_dir" not in seen[0]
+    assert not (tmp_path / "record").exists()
+    assert report.notes == ["видео не записано: установка ffmpeg завершилась с кодом 1: offline"]
+    assert report.exit_code == 0
+    assert format_report_text(report).count("видео не записано") == 1
+    assert "видео не записано" in format_report_markdown(report)
+
+
+def test_launch_failure_names_missing_ffmpeg(pw_dir):
+    err = Exception(
+        "BrowserType.launch_persistent_context: Connection closed while reading from the driver"
+    )
+    assert deploy.launch_failure({}, err) is None
+    problem = deploy.launch_failure({"record_video_dir": "x"}, err)
+    assert "ffmpeg" in str(problem) and "--fetch-browser" not in str(problem)
+    assert "ffmpeg" in str(deploy.launch_failure({"record_video_dir": "x"}, None))
+    # A proxy failure keeps its own wording.
+    assert deploy.launch_failure({"record_video_dir": "x"}, Exception("proxy refused")) is None
+
+    exe = deploy.ffmpeg_candidates()[0]
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"x")
+    problem = str(deploy.launch_failure({"record_video_dir": "x"}, err))
+    assert "RECORD_VIDEO" in problem and "Connection closed" in problem
+    assert "--fetch-browser" not in problem
 
 
 def test_browser_options_launch_windows_config(make_settings, monkeypatch, tmp_path):

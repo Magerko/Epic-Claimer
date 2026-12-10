@@ -255,6 +255,172 @@ class BrowserProblem(Exception):
     pass
 
 
+# ---------------------------------------------------------------- ffmpeg for RECORD_VIDEO
+
+# Playwright writes the video through its own ffmpeg build, which `camoufox fetch` never
+# installs, so a clean machine with RECORD_VIDEO=true dies at launch without it.
+FFMPEG_INSTALL_TIMEOUT = 5 * 60
+FFMPEG_EXECUTABLES = {"win32": "ffmpeg-win64.exe", "darwin": "ffmpeg-mac"}
+FFMPEG_INSTALL_COMMAND = "uv run python -m playwright install ffmpeg"
+
+
+class FfmpegProblem(Exception):
+    pass
+
+
+def playwright_browsers_dir() -> Path:
+    """Where Playwright keeps browsers and ffmpeg (same rules as its registry)."""
+    import playwright
+
+    package = Path(playwright.__file__).parent.joinpath("driver", "package")
+    env = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    if env == "0":
+        return package.joinpath(".local-browsers")
+    if env:
+        return Path(env).absolute()
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or Path.home().joinpath("AppData", "Local")
+    elif sys.platform == "darwin":
+        base = Path.home().joinpath("Library", "Caches")
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or Path.home().joinpath(".cache")
+    return Path(base).joinpath("ms-playwright")
+
+
+def ffmpeg_candidates() -> list[Path]:
+    """Executable paths Playwright may use for the installed driver's ffmpeg revision."""
+    import playwright
+
+    browsers_json = Path(playwright.__file__).parent.joinpath("driver", "package", "browsers.json")
+    entry = next(
+        b for b in json.loads(browsers_json.read_text("utf-8"))["browsers"] if b["name"] == "ffmpeg"
+    )
+    name = FFMPEG_EXECUTABLES.get(sys.platform, "ffmpeg-linux")
+    root = playwright_browsers_dir()
+    dirs = [f"ffmpeg-{entry['revision']}"]
+    # A per-platform override lands in its own folder; I don't compute Playwright's platform
+    # tag, so every override is a candidate.
+    for platform, revision in (entry.get("revisionOverrides") or {}).items():
+        dirs.append(f"ffmpeg_{platform}_special".replace("-", "_") + f"-{revision}")
+    return [root.joinpath(d, name) for d in dirs]
+
+
+def find_ffmpeg() -> Path | None:
+    try:
+        return next((p for p in ffmpeg_candidates() if p.is_file()), None)
+    except (OSError, ValueError, KeyError, StopIteration):
+        return None
+
+
+def _kill_tree(proc) -> None:
+    import subprocess
+
+    with suppress(OSError):
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=30
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(Exception):
+        proc.kill()
+        proc.wait(10)
+
+
+def run_ffmpeg_install(timeout: float) -> tuple[int, str]:
+    """(exit code, output) of `python -m playwright install ffmpeg` in this interpreter."""
+    import subprocess
+
+    # The CLI is a Python wrapper around a Node process, so a timeout has to take down
+    # the whole tree, not just the wrapper.
+    extra = (
+        dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        if sys.platform == "win32"
+        else dict(start_new_session=True)
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "playwright", "install", "ffmpeg"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **extra,
+    )
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        raise
+    return proc.returncode, output or ""
+
+
+def ensure_ffmpeg() -> Path:
+    """Return Playwright's ffmpeg, installing it when absent; FfmpegProblem says why not."""
+    import subprocess
+
+    found = find_ffmpeg()
+    if found:
+        return found
+    try:
+        expected = ffmpeg_candidates()[0]
+    except Exception as err:
+        raise FfmpegProblem(
+            f"не удалось узнать версию ffmpeg у Playwright ({short_error(err, 120)})"
+        ) from err
+    logger.info(f"Playwright ffmpeg is missing ({expected}), installing it for RECORD_VIDEO")
+    started = time.monotonic()
+    try:
+        code, output = run_ffmpeg_install(FFMPEG_INSTALL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise FfmpegProblem(
+            f"ffmpeg для записи не скачался за {FFMPEG_INSTALL_TIMEOUT // 60} мин"
+        ) from None
+    except OSError as err:
+        raise FfmpegProblem(
+            f"не удалось запустить установку ffmpeg ({short_error(err, 120)})"
+        ) from err
+    if code != 0:
+        logger.debug(f"playwright install ffmpeg output: {redact(output[-2000:])}")
+        lines = [re.sub(r"\x1b\[[0-9;]*m", "", ln).strip() for ln in output.splitlines()]
+        lines = [ln for ln in lines if ln]
+        # The Node CLI retries and ends with a generic "Download failure" under stack traces;
+        # the first "Error: ..." line carries the real cause (DNS, refused, proxy).
+        errors = [ln for ln in lines if ln.startswith("Error")]
+        why = redact(errors[0] if errors else (lines or [""])[-1])[:200]
+        raise FfmpegProblem(
+            f"установка ffmpeg завершилась с кодом {code}" + (f": {why}" if why else "")
+        )
+    found = find_ffmpeg()
+    if not found:
+        raise FfmpegProblem(f"после установки ffmpeg не найден в {expected.parent}")
+    logger.info(f"Playwright ffmpeg installed in {time.monotonic() - started:.0f} s: {found}")
+    return found
+
+
+def launch_failure(options: dict, err: BaseException | None) -> BrowserProblem | None:
+    """With recording on, name the video side of a failed launch instead of the browser."""
+    if not options.get("record_video_dir"):
+        return None
+    # Proxy and install problems surface here too and already have exact wording.
+    text = str(err) if err else ""
+    if err and not re.search(
+        r"ffmpeg|launch|Connection closed|Browser closed|has been closed", text
+    ):
+        return None
+    if not find_ffmpeg():
+        return BrowserProblem(
+            "браузер не запустился: для записи видео (RECORD_VIDEO=true) нет ffmpeg "
+            f"Playwright — выполните {FFMPEG_INSTALL_COMMAND} или выключите RECORD_VIDEO"
+        )
+    what = short_error(err, 160) if err else f"нет ответа за {BROWSER_LAUNCH_TIMEOUT} с"
+    return BrowserProblem(
+        f"браузер не запустился с записью видео (RECORD_VIDEO=true): {what} — "
+        "проверьте прогон без RECORD_VIDEO"
+    )
+
+
 def browser_options(account: EpicAccount, headless: bool, record_dir: Path | None = None) -> dict:
     s = _settings()
     proxy = s.proxy_for(account)
@@ -288,6 +454,7 @@ class BrowserSession:
         from camoufox import AsyncCamoufox
 
         self._cm = AsyncCamoufox(**options)
+        self._options = options
         self.context = None
 
     async def __aenter__(self):
@@ -305,10 +472,17 @@ class BrowserSession:
             self.context = await asyncio.wait_for(self._cm.__aenter__(), BROWSER_LAUNCH_TIMEOUT)
         except asyncio.TimeoutError:
             await self._close()
-            raise BrowserProblem(
+            raise launch_failure(self._options, None) or BrowserProblem(
                 f"браузер не запустился за {BROWSER_LAUNCH_TIMEOUT} с — попробуйте "
                 "uv run app/deploy.py --fetch-browser"
             ) from None
+        except Exception as err:
+            await self._close()
+            if isinstance(err, BrowserProblem) or not (
+                problem := launch_failure(self._options, err)
+            ):
+                raise
+            raise problem from err
         except BaseException:
             await self._close()
             raise
@@ -454,8 +628,15 @@ async def run_all_accounts(headless: bool | None = None) -> RunReport:
     report = RunReport()
     record_dir = None
     if s.RECORD_VIDEO:
-        record_dir = RECORD_DIR.joinpath(datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
-        record_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            await asyncio.to_thread(ensure_ffmpeg)
+        except Exception as err:
+            why = str(err) if isinstance(err, FfmpegProblem) else short_error(err, 200)
+            logger.warning(f"Video recording is off for this run: {why}")
+            report.notes.append(f"видео не записано: {why}")
+        else:
+            record_dir = RECORD_DIR.joinpath(datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+            record_dir.mkdir(parents=True, exist_ok=True)
     try:
         await asyncio.to_thread(ensure_browser)
     except Exception as err:
@@ -901,6 +1082,15 @@ async def run_check() -> int:
         line(None, f"Браузер Camoufox {version} (проверенная сборка {pinned}: --fetch-browser)")
     else:
         line(True, f"Браузер Camoufox {version} ({where})")
+    if s.RECORD_VIDEO:
+        if found := find_ffmpeg():
+            line(True, f"ffmpeg для записи видео: есть ({found})")
+        else:
+            line(
+                None,
+                f"ffmpeg для записи видео не найден в {playwright_browsers_dir()} — "
+                "будет скачан перед первым прогоном",
+            )
 
     try:
         from services.epic_games_service import get_promotions

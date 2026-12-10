@@ -50,6 +50,7 @@ class RunReport:
     accounts: List[AccountReport] = field(default_factory=list)
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     finished_at: datetime | None = None
+    notes: List[str] = field(default_factory=list)  # run-wide warnings, one line each
 
     @property
     def exit_code(self) -> int:
@@ -70,6 +71,7 @@ def _result_line(r: ClaimResult) -> str:
 
 def format_report_text(report: RunReport) -> str:
     lines = ["Epic-Claimer: итог прогона"]
+    lines.extend(f"⚠️ {note}" for note in report.notes)
     for acc in report.accounts:
         lines.append("")
         if not acc.logged_in:
@@ -94,6 +96,8 @@ def _md(text: str) -> str:
 def format_report_markdown(report: RunReport) -> str:
     when = (report.finished_at or report.started_at).strftime("%Y-%m-%d %H:%M UTC")
     lines = [f"## Epic-Claimer — итог прогона ({when})", ""]
+    for note in report.notes:
+        lines.extend([f"⚠️ {_md(note)}", ""])
     for acc in report.accounts:
         if not acc.logged_in:
             lines.append(f"### ❌ {acc.email}: не вошёл")
