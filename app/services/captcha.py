@@ -123,6 +123,20 @@ class CaptchaRounds:
     def exhausted(self) -> bool:
         return self.rounds >= self.max_rounds
 
+    @property
+    def total(self) -> int:
+        return len(self.outcomes)
+
+    @property
+    def solved(self) -> int:
+        return self.outcomes.count(SOLVED)
+
+    def new_page(self) -> None:
+        """A reloaded page is a fresh challenge session: its rounds are counted anew."""
+        self.rounds = 0
+        if self.agent is not None:
+            reset_solver_queues(self.agent)
+
     def attach(self) -> None:
         # The agent must hear getcaptcha before the challenge opens, so it joins early.
         enable_thinking(

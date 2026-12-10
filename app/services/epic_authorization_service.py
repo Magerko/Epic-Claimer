@@ -17,7 +17,7 @@ from playwright.async_api import Page, Response, expect
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from services import captcha
-from services.captcha import CaptchaRounds, challenge_visible
+from services.captcha import CaptchaRounds, challenge_visible, plural_attempts
 from services.mfa import MfaError, fresh_totp_code, wait_for_mail_code
 from settings import SCREENSHOTS_DIR, EpicAccount, settings
 from utils import command_hint, redact, short_error
@@ -65,6 +65,10 @@ MFA_SUBMIT_SELECTORS = (
     "#continue",
     "button#submit",
 )
+MAX_PAGE_RELOADS = 3
+EXHAUSTED = "exhausted"
+STALE_FORM = re.compile(r"(?i)refresh the page|incorrect response|reload")
+
 EMAIL_SUBMIT_SELECTORS = ("#continue", 'form button[type="submit"]')
 PASSWORD_SUBMIT_SELECTORS = ("#sign-in", 'form button[type="submit"]')
 
@@ -367,18 +371,31 @@ class EpicAuthorization:
         self._analytics_at: float | None = None
         self._submits: dict[str, list[float]] = {}
         self._step = "start"
+        self._reloads = 0
+        self._last_problem = ""
+        self._problem_kind = ""
+        self._banner: tuple[str, bool] | None = None
         self._captcha_finished_at = 0.0
         self._captcha_hidden_at: float | None = None
         self._captcha: CaptchaRounds | None = None
         self._watch: GeminiErrorWatch | None = None
 
     async def _on_response_anything(self, r: Response):
-        if r.request.method != "POST" or "talon" in r.url:
+        if r.request.method != "POST":
+            return
+        if "talon" in r.url:
+            # Talon runs the captcha for Epic; its answers show where a token got refused.
+            logger.debug(f"Talon POST {url_for_log(r.url)} -> {r.status}")
             return
 
         if "/id/api/" in r.url:
             path = re.sub(r"[0-9a-f]{32}", "<id>", r.url.split("?")[0].split("/id/api")[-1])
             logger.debug(f"Epic API POST {path} -> {r.status}")
+            if r.status >= 400 and "/id/api/login" not in r.url:
+                with suppress(Exception):
+                    body = await r.json()
+                    if code := body.get("errorCode"):
+                        logger.debug(f"Epic API {path} errorCode: {redact(str(code))[:120]}")
         if "/id/api/login/mfa" in r.url and r.ok:
             self._mfa_accepted = True
         if r.url.split("?")[0].endswith("/id/api/login") and r.status == 200:
@@ -469,7 +486,8 @@ class EpicAuthorization:
     async def _login_state(self) -> str:
         """What the sign-in page wants from me right now.
 
-        "error", "captcha", "mfa", "success", "password", "email" or "loading".
+        "error", "captcha", "mfa", "success", "stale" (Epic wants the page reloaded),
+        "password", "email" or "loading".
         """
         if self._login_error:
             return "error"
@@ -497,6 +515,9 @@ class EpicAuthorization:
             self._analytics_at = self._analytics_at or now
             if now - self._analytics_at > SUCCESS_GRACE_ANALYTICS:
                 return "success"
+        self._banner = await self._form_banner()
+        if self._banner and self._banner[1]:
+            return "stale"
         return await form_step(self.page, self._editable)
 
     def _may_submit(self, form: str) -> bool:
@@ -548,34 +569,99 @@ class EpicAuthorization:
         self._captcha_hidden_at = self._captcha_hidden_at or now
         return now - self._captcha_hidden_at > CAPTCHA_GONE_AFTER
 
-    def _captcha_failure(self, watch: GeminiErrorWatch) -> LoginFailure:
-        said = watch.reason()
-        reason, why = said if said else (LoginReason.CAPTCHA, None)
-        # Every round already took minutes; another whole sign-in would not fit the account's
-        # time limit and would hit the same check again.
-        return LoginFailure(reason, text=self._captcha.failure_text(why), retry=False)
+    async def _form_banner(self) -> tuple[str, bool] | None:
+        """(text, the page must be reloaded) for an error Epic shows on the sign-in page.
 
-    async def _solve_visible_captcha(self, watch: GeminiErrorWatch) -> None:
+        Epic's own alert (#form-error) says "Incorrect response. Please refresh the page."
+        when it refuses a captcha token, and after that the form is dead: Continue only
+        brings up another challenge whose answer is refused as well (cloud run 4). Talon,
+        the layer that runs hCaptcha for Epic, has its own "TRY AGAIN" error box.
+        """
+        for selector, stale in (
+            ("#form-error-message", None),
+            ('[id^="talon_error_message"]', True),
+        ):
+            if node := await first_shown(self.page, (selector,)):
+                with suppress(Exception):
+                    text = " ".join((await node.inner_text(timeout=1000)).split())[:200]
+                    if text and "{{" not in text:
+                        return text, stale if stale is not None else bool(STALE_FORM.search(text))
+        return None
+
+    def _give_up(self, prefix: str = "") -> LoginFailure:
+        """The final word on a sign-in that the captcha side did not let through.
+
+        It names what happened last and in substance; Gemini 503s the solver got past by
+        retrying are not a reason. Another whole attempt would repeat the same reloads, so
+        it is not retried.
+        """
+        rounds = self._captcha.total
+        facts = [f"капча: решено {self._captcha.solved} из {rounds}"] if rounds else []
+        if self._reloads:
+            facts.append(f"перезагрузок страницы: {self._reloads}")
+        what = self._last_problem or "капча не пройдена"
+        if prefix:
+            what = f"{prefix}: {what}"
+        text = f"{what} ({'; '.join(facts)})" if facts else what
+        reason = LoginReason.GEMINI_BUSY if self._problem_kind == "busy" else LoginReason.CAPTCHA
+        return LoginFailure(reason, text=text, retry=False)
+
+    def _note_problem(self, text: str, kind: str = "captcha") -> None:
+        self._last_problem, self._problem_kind = text, kind
+        logger.info(f"Sign-in setback: {text}")
+
+    async def _solve_visible_captcha(self, watch: GeminiErrorWatch) -> str:
         if early := watch.failure():
             # A rejected key or a missing model will not get better with another round.
             if early.reason == LoginReason.GEMINI_ERROR or watch.quota_hits >= 3:
                 raise early
         if self._captcha.exhausted:
-            raise self._captcha_failure(watch)
-        await self._save_snapshot(f"captcha{self._captcha.rounds + 1}", keep_frames=True)
+            self._note_problem(
+                f"капча появляется снова после {plural_attempts(self._captcha.rounds)}"
+            )
+            return EXHAUSTED
+        await self._save_snapshot(f"captcha{self._captcha.total + 1}", keep_frames=True)
         self._captcha_hidden_at = None
+        busy_before = watch.busy_hits
         outcome = await self._captcha.solve(moved_on=self._past_captcha)
         self._captcha_finished_at = time.monotonic()
-        if outcome not in (captcha.SOLVED, captcha.GONE):
-            # hCaptcha needs a moment to put up the next challenge after a wrong answer.
-            await asyncio.sleep(CAPTCHA_RETRY_PAUSE)
+        if outcome in (captcha.TIMEOUT, captcha.ERROR) and watch.busy_hits > busy_before:
+            self._note_problem(GEMINI_BUSY_MESSAGE, "busy")
+        elif outcome in captcha.OUTCOME_TEXT:
+            text = captcha.OUTCOME_TEXT[outcome]
+            if outcome == captcha.ERROR and self._captcha.last_error:
+                text = f"{text}: {self._captcha.last_error}"
+            self._note_problem(f"капча не решена — {text}")
+        return outcome
+
+    async def _reload_login(self, why: str) -> None:
+        """Start the sign-in over on a fresh page: a new talon session, a new challenge."""
+        if self._reloads >= MAX_PAGE_RELOADS:
+            raise self._give_up()
+        self._reloads += 1
+        logger.info(f"Reloading the sign-in page ({self._reloads}/{MAX_PAGE_RELOADS}): {why}")
+        await self._save_snapshot(f"reload{self._reloads}")
+        self._login_error = None
+        self._password_accepted = False
+        self._accepted_at = None
+        self._submits = {}
+        self._captcha_finished_at = 0.0
+        self._captcha.new_page()
+        await self.page.goto(URL_LOGIN_POINT, wait_until="domcontentloaded")
 
     async def _sign_in_flow(self, watch: GeminiErrorWatch) -> None:
+        # Per page load; the account's TASK_TIMEOUT_SECONDS bounds the whole thing.
         limit = LOGIN_BASE_TIMEOUT + self._captcha.max_rounds * self._captcha.round_budget
         deadline = time.monotonic() + limit
         last_state, changed_at = None, time.monotonic()
         submitted_at = datetime.now(timezone.utc)
         mfa_done = False
+
+        async def reload(why: str) -> None:
+            nonlocal deadline, last_state, changed_at, mfa_done
+            await self._reload_login(why)
+            deadline = time.monotonic() + limit
+            last_state, changed_at, mfa_done = None, time.monotonic(), False
 
         while True:
             state = await self._login_state()
@@ -587,6 +673,14 @@ class EpicAuthorization:
 
             if state == "success":
                 return
+            if state == "stale":
+                banner = self._banner[0]
+                if self._captcha.outcomes and self._captcha.outcomes[-1] == captcha.SOLVED:
+                    self._note_problem(f"Epic не принял решённую капчу ({banner})", "epic")
+                else:
+                    self._note_problem(f"Epic просит обновить страницу входа ({banner})", "epic")
+                await reload(banner)
+                continue
             if state == "error":
                 code = str(self._login_error.get("errorCode"))
                 failure = classify_login_error(code)
@@ -597,7 +691,13 @@ class EpicAuthorization:
                 await self._complete_mfa(submitted_at)
                 mfa_done = True
             elif state == "captcha":
-                await self._solve_visible_captcha(watch)
+                outcome = await self._solve_visible_captcha(watch)
+                if outcome not in (captcha.SOLVED, captcha.GONE):
+                    # After a refused answer talon keeps the old session and shows a new
+                    # task in place; the only pass that followed one (cloud run 4) was then
+                    # refused by Epic, so I go on from a fresh page instead.
+                    await reload(f"captcha round {outcome}")
+                    continue
                 deadline = max(deadline, time.monotonic() + LOGIN_IDLE_TIMEOUT)
                 changed_at = time.monotonic()
             elif state == "mfa" and not mfa_done:
@@ -614,14 +714,19 @@ class EpicAuthorization:
                 state in ("email", "password") and len(self._submits.get(state, [])) >= MAX_SUBMITS
             ):
                 if now - self._submits[state][-1] > RESUBMIT_AFTER:
+                    said = f": «{self._banner[0]}»" if self._banner else ""
                     raise LoginFailure(
                         LoginReason.UNKNOWN,
-                        f"Epic снова показывает форму ({state}) после {MAX_SUBMITS} отправок",
+                        f"Epic снова показывает форму ({state}) после {MAX_SUBMITS} отправок{said}",
                     )
 
             now = time.monotonic()
             if now > deadline:
-                raise watch.final_failure() or LoginFailure(
+                if early := watch.failure():
+                    raise early
+                if self._last_problem:
+                    raise self._give_up(f"вход не завершился за {int(limit)} с")
+                raise LoginFailure(
                     LoginReason.TIMEOUT, f"вход не завершился за {int(limit)} с (шаг: {state})"
                 )
             if state == "loading" and now - changed_at > LOGIN_IDLE_TIMEOUT:
@@ -668,9 +773,11 @@ class EpicAuthorization:
         while time.monotonic() < deadline:
             if self._captcha is not None and await challenge_visible(self.page):
                 try:
-                    await self._solve_visible_captcha(self._watch or GeminiErrorWatch())
+                    outcome = await self._solve_visible_captcha(self._watch or GeminiErrorWatch())
                 except LoginFailure as failure:
                     return failure
+                if outcome == EXHAUSTED:
+                    return self._give_up()
                 deadline = time.monotonic() + MFA_RESULT_TIMEOUT
                 continue
             if self._login_error:
@@ -756,6 +863,10 @@ class EpicAuthorization:
         self._analytics_at = None
         self._submits = {}
         self._step = "start"
+        self._reloads = 0
+        self._last_problem = ""
+        self._problem_kind = ""
+        self._banner = None
         self._captcha_finished_at = 0.0
         while not self._is_login_success_signal.empty():
             self._is_login_success_signal.get_nowait()

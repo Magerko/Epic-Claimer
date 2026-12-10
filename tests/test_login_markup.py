@@ -89,6 +89,27 @@ def test_password_step_with_readonly_email_is_password():
 
 
 @needs_browser
+def test_incorrect_response_banner_is_read():
+    from services.epic_authorization_service import EpicAuthorization
+    from settings import EpicAccount
+
+    account = EpicAccount(email="player@example.com", password="pw")
+
+    async def probe(page):
+        auth = EpicAuthorization(page, account)
+        refused = await auth._form_banner()
+        await page.set_content((PAGES / "login_email_step.html").read_text("utf-8"))
+        clean = await auth._form_banner()
+        return refused, clean
+
+    refused, clean = asyncio.run(
+        _on_page((PAGES / "login_incorrect_response.html").read_text("utf-8"), probe)
+    )
+    assert refused == ("Incorrect response. Please refresh the page.", True)
+    assert clean is None
+
+
+@needs_browser
 def test_detector_states_on_simple_forms():
     def form(*fields):
         return "<form>" + "".join(fields) + "<button type=submit>Go</button></form>"

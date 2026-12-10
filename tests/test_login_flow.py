@@ -37,13 +37,18 @@ class FakeEpic:
     `answers` are what the solver gets back per round; a pass hides the challenge.
     """
 
-    def __init__(self, captcha_at=None, answers=(), stuck=False):
+    def __init__(self, captcha_at=None, answers=(), stuck=False, refuse=0):
         self.url = LOGIN
         self.form = None if stuck else "email"
+        self.captcha_first = captcha_at
         self.captcha_at = captcha_at
         self.captcha_shown = False
         self.answers = list(answers)
         self.after_captcha = None
+        # How many solved challenges Epic itself refuses with "Incorrect response".
+        self.refuse = refuse
+        self.banner = None
+        self.dead = False
         self.actions = []
         self.listeners = []
 
@@ -51,7 +56,9 @@ class FakeEpic:
     def submit(self, form):
         self.actions.append(form)
         nxt = "password" if form == "email" else "done"
-        if self.captcha_at == form:
+        self.banner = None
+        if self.dead or self.captcha_at == form:
+            # A dead form only ever leads to another challenge (cloud run 4).
             self.captcha_shown, self.form, self.after_captcha = True, None, nxt
             self.captcha_at = None
         else:
@@ -63,13 +70,28 @@ class FakeEpic:
         else:
             self.form = nxt
 
+    def on_answer(self):
+        pass
+
     def answer(self):
         self.actions.append("captcha")
+        self.on_answer()
         signal = self.answers.pop(0) if self.answers else ChallengeSignal.FAILURE
         if signal == ChallengeSignal.SUCCESS:
             self.captcha_shown = False
-            self._go(self.after_captcha)
+            if self.dead or self.refuse:
+                self.refuse = max(0, self.refuse - 1)
+                self.dead, self.form = True, "email"
+                self.banner = ("Incorrect response. Please refresh the page.", True)
+            else:
+                self._go(self.after_captcha)
+        # A wrong answer leaves the overlay up with a new task in it.
         return signal
+
+    async def goto(self, url, **kwargs):
+        self.actions.append("reload")
+        self.url, self.form, self.banner, self.dead = LOGIN, "email", None, False
+        self.captcha_shown, self.captcha_at = False, self.captcha_first
 
     # -- Playwright surface the code touches outside the patched helpers
     def remove_listener(self, event, handler):
@@ -109,6 +131,9 @@ def make_auth(monkeypatch, epic, rounds=3):
     async def no_snapshot(*a, **kw):
         return None
 
+    async def banner():
+        return epic.banner
+
     monkeypatch.setattr(auth_mod, "challenge_visible", visible)
     monkeypatch.setattr(auth_mod, "LOGIN_POLL", 0)
     monkeypatch.setattr(auth_mod, "LOGIN_BASE_TIMEOUT", 5)
@@ -119,6 +144,8 @@ def make_auth(monkeypatch, epic, rounds=3):
     auth._submit_email = submit_email
     auth._submit_password = submit_password
     auth._save_snapshot = no_snapshot
+    auth._form_banner = banner
+    monkeypatch.setattr(auth_mod, "CAPTCHA_RETRY_PAUSE", 0)
 
     auth._reset_attempt()
     auth._captcha = CaptchaRounds(page, FastConfig(), rounds)
@@ -185,39 +212,86 @@ def test_captcha_after_password(monkeypatch):
     assert epic.actions == ["email", "password", "captcha"]
 
 
-def test_second_round_after_wrong_answer(monkeypatch):
+def test_wrong_answer_goes_on_from_a_fresh_page(monkeypatch):
     epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.FAILURE, ChallengeSignal.SUCCESS])
     auth = make_auth(monkeypatch, epic)
-    monkeypatch.setattr(auth_mod, "CAPTCHA_RETRY_PAUSE", 0)
     run_flow(auth)
-    assert epic.actions == ["email", "captcha", "captcha", "password"]
+    assert epic.actions == ["email", "captcha", "reload", "email", "captcha", "password"]
+    assert epic.url == STORE
 
 
-def test_captcha_not_solved(monkeypatch):
-    epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.FAILURE] * 5)
+def test_incorrect_response_banner_reloads_instead_of_resubmitting(monkeypatch):
+    # Cloud run 4: hCaptcha passed the answer, Epic showed "Incorrect response. Please
+    # refresh the page." and every later Continue on that form led to a wasted challenge.
+    epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.SUCCESS] * 2, refuse=1)
     auth = make_auth(monkeypatch, epic)
-    monkeypatch.setattr(auth_mod, "CAPTCHA_RETRY_PAUSE", 0)
+    run_flow(auth)
+    assert epic.actions == ["email", "captcha", "reload", "email", "captcha", "password"]
+    assert epic.url == STORE
+
+
+def test_refused_every_time_names_epic_not_gemini(monkeypatch):
+    epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.SUCCESS] * 9, refuse=9)
+    auth = make_auth(monkeypatch, epic)
+    watch = GeminiErrorWatch()
+    # 503s the solver got through by retrying are no reason for the failure.
+    epic.on_answer = lambda: watch.feed("Retry request (1/3) - 503 UNAVAILABLE. high demand")
+    with pytest.raises(LoginFailure) as info:
+        run_flow(auth, watch)
+    failure = info.value
+    assert epic.actions.count("reload") == auth_mod.MAX_PAGE_RELOADS
+    assert epic.actions.count("captcha") == auth_mod.MAX_PAGE_RELOADS + 1
+    assert failure.reason == LoginReason.CAPTCHA and failure.retryable is False
+    assert failure.message == (
+        "Epic не принял решённую капчу (Incorrect response. Please refresh the page.) "
+        "(капча: решено 4 из 4; перезагрузок страницы: 3)"
+    )
+    assert "Gemini" not in failure.message and "password" not in epic.actions
+
+
+def test_captcha_never_solved(monkeypatch):
+    epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.FAILURE] * 9)
+    auth = make_auth(monkeypatch, epic)
     with pytest.raises(LoginFailure) as info:
         run_flow(auth)
     failure = info.value
-    assert epic.actions.count("captcha") == 3
+    assert epic.actions.count("captcha") == 4 and epic.actions.count("reload") == 3
     assert failure.reason == LoginReason.CAPTCHA and failure.retryable is False
     assert failure.message == (
-        "капча не решена за 3 попытки: hCaptcha не принял ответ Gemini (неверный ответ)"
+        "капча не решена — hCaptcha не принял ответ Gemini (неверный ответ) "
+        "(капча: решено 0 из 4; перезагрузок страницы: 3)"
     )
-    assert "password" not in epic.actions
 
 
-def test_captcha_not_solved_names_busy_gemini(monkeypatch):
-    epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.EXECUTION_TIMEOUT] * 5)
+def test_unsolved_because_gemini_busy_in_that_round(monkeypatch):
+    epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.EXECUTION_TIMEOUT] * 9)
     auth = make_auth(monkeypatch, epic)
-    monkeypatch.setattr(auth_mod, "CAPTCHA_RETRY_PAUSE", 0)
+    watch = GeminiErrorWatch()
+    epic.on_answer = lambda: watch.feed("Retry request (3/3) - 503 UNAVAILABLE. high demand")
+    with pytest.raises(LoginFailure) as info:
+        run_flow(auth, watch)
+    assert info.value.reason == LoginReason.GEMINI_BUSY
+    assert info.value.message.startswith("сервер Gemini перегружен (503 UNAVAILABLE)")
+
+
+def test_busy_before_a_round_is_not_blamed(monkeypatch):
+    epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.FAILURE] * 9)
+    auth = make_auth(monkeypatch, epic)
     watch = GeminiErrorWatch()
     watch.feed("Retry request (2/3) - Exception: 503 UNAVAILABLE. high demand")
     with pytest.raises(LoginFailure) as info:
         run_flow(auth, watch)
-    assert info.value.reason == LoginReason.GEMINI_BUSY
-    assert info.value.message.startswith("капча не решена за 3 попытки: сервер Gemini перегружен")
+    assert info.value.reason == LoginReason.CAPTCHA
+    assert "hCaptcha не принял" in info.value.message
+
+
+def test_captcha_rounds_are_counted_per_page():
+    rounds = CaptchaRounds(FakeEpic(), FastConfig(), 3)
+    rounds.agent = FakeAgent(rounds.page)
+    rounds.rounds, rounds.outcomes = 3, ["solved", "rejected", "solved"]
+    assert rounds.exhausted
+    rounds.new_page()
+    assert not rounds.exhausted and rounds.total == 3 and rounds.solved == 2
 
 
 def test_rejected_key_stops_at_once(monkeypatch):
