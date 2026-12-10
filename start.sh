@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Epic-Claimer launcher for Linux and macOS. Russian text lives in app/launcher.py.
+UV_VERSION="0.13.14"  # uv version to install when it is missing; keep in sync with docker/Dockerfile
 cd -- "$(dirname -- "$0")" || { echo "Cannot open the program folder"; exit 1; }
 
 ALIVE_FILE="$(mktemp 2>/dev/null || echo "")"
@@ -38,9 +39,9 @@ export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 if ! command -v uv >/dev/null 2>&1; then
     echo "uv (the Python package manager) was not found. Installing it from https://astral.sh/uv ..."
     if command -v curl >/dev/null 2>&1; then
-        curl -LsSf https://astral.sh/uv/install.sh | sh
+        curl -LsSf https://astral.sh/uv/${UV_VERSION}/install.sh | sh
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO- https://astral.sh/uv/install.sh | sh
+        wget -qO- https://astral.sh/uv/${UV_VERSION}/install.sh | sh
     else
         echo "Neither curl nor wget is available. Install one of them, or install uv by hand:"
         echo "https://docs.astral.sh/uv/getting-started/installation/"
