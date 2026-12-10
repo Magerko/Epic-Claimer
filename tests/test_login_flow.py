@@ -1,0 +1,326 @@
+"""The sign-in loop against a scripted fake of Epic's pages: a visible hCaptcha may show up
+before the password, after it, or not at all, and an unsolved one must be named as such."""
+
+import asyncio
+
+import pytest
+from hcaptcha_challenger.models import ChallengeSignal
+
+import services.epic_authorization_service as auth_mod
+from services import captcha as captcha_mod
+from services.captcha import CaptchaRounds, plural_attempts, reset_solver_queues
+from services.epic_authorization_service import (
+    EpicAuthorization,
+    GeminiErrorWatch,
+    LoginFailure,
+    LoginReason,
+)
+from settings import EpicAccount
+from utils import strip_browser_logs
+
+STORE = "https://store.epicgames.com/en-US/"
+LOGIN = "https://www.epicgames.com/id/login?lang=en-US"
+
+
+class FastConfig:
+    EXECUTION_TIMEOUT = 0.5
+    RESPONSE_TIMEOUT = 0.5
+
+    def model_copy(self, update=None):
+        return self
+
+
+class FakeEpic:
+    """Epic's sign-in pages as a small state machine.
+
+    `captcha_at` is "email", "password" or None: after which submit the challenge shows.
+    `answers` are what the solver gets back per round; a pass hides the challenge.
+    """
+
+    def __init__(self, captcha_at=None, answers=(), stuck=False):
+        self.url = LOGIN
+        self.form = None if stuck else "email"
+        self.captcha_at = captcha_at
+        self.captcha_shown = False
+        self.answers = list(answers)
+        self.after_captcha = None
+        self.actions = []
+        self.listeners = []
+
+    # -- what the flow does
+    def submit(self, form):
+        self.actions.append(form)
+        nxt = "password" if form == "email" else "done"
+        if self.captcha_at == form:
+            self.captcha_shown, self.form, self.after_captcha = True, None, nxt
+            self.captcha_at = None
+        else:
+            self._go(nxt)
+
+    def _go(self, nxt):
+        if nxt == "done":
+            self.form, self.url = None, STORE
+        else:
+            self.form = nxt
+
+    def answer(self):
+        self.actions.append("captcha")
+        signal = self.answers.pop(0) if self.answers else ChallengeSignal.FAILURE
+        if signal == ChallengeSignal.SUCCESS:
+            self.captcha_shown = False
+            self._go(self.after_captcha)
+        return signal
+
+    # -- Playwright surface the code touches outside the patched helpers
+    def remove_listener(self, event, handler):
+        self.listeners.append((event, handler))
+
+
+class FakeAgent:
+    def __init__(self, epic):
+        self.epic = epic
+        self._captcha_response_queue = asyncio.Queue()
+        self._captcha_payload_queue = asyncio.Queue()
+        self._task_handler = object()
+
+    async def wait_for_challenge(self):
+        return self.epic.answer()
+
+
+def make_auth(monkeypatch, epic, rounds=3):
+    page = epic
+    auth = EpicAuthorization(page, EpicAccount(email="p@x.com", password="pw-123456"))
+
+    async def visible(_page):
+        return epic.captcha_shown
+
+    async def editable(selector):
+        return epic.form == selector.lstrip("#") and not epic.captcha_shown
+
+    async def no_mfa():
+        return False
+
+    async def submit_email():
+        epic.submit("email")
+
+    async def submit_password():
+        epic.submit("password")
+
+    async def no_snapshot(*a, **kw):
+        return None
+
+    monkeypatch.setattr(auth_mod, "challenge_visible", visible)
+    monkeypatch.setattr(auth_mod, "LOGIN_POLL", 0)
+    monkeypatch.setattr(auth_mod, "LOGIN_BASE_TIMEOUT", 5)
+    monkeypatch.setattr(auth_mod, "LOGIN_IDLE_TIMEOUT", 0.3)
+    monkeypatch.setattr(captcha_mod, "BUDGET_SLACK", 0)
+    auth._editable = editable
+    auth._mfa_form_visible = no_mfa
+    auth._submit_email = submit_email
+    auth._submit_password = submit_password
+    auth._save_snapshot = no_snapshot
+
+    auth._reset_attempt()
+    auth._captcha = CaptchaRounds(page, FastConfig(), rounds)
+    auth._captcha.agent = FakeAgent(epic)
+    return auth
+
+
+def run_flow(auth, watch=None):
+    async def scenario():
+        await auth._sign_in_flow(watch or GeminiErrorWatch())
+
+    asyncio.run(scenario())
+
+
+def test_no_captcha(monkeypatch):
+    epic = FakeEpic()
+    auth = make_auth(monkeypatch, epic)
+    run_flow(auth)
+    assert epic.actions == ["email", "password"]
+    assert auth._captcha.rounds == 0
+
+
+def test_captcha_before_password(monkeypatch):
+    # From datacenter addresses Epic shows "One more step" right after the e-mail.
+    epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.SUCCESS])
+    auth = make_auth(monkeypatch, epic)
+    run_flow(auth)
+    assert epic.actions == ["email", "captcha", "password"]
+    assert epic.url == STORE
+
+
+def test_captcha_after_password(monkeypatch):
+    epic = FakeEpic(captcha_at="password", answers=[ChallengeSignal.SUCCESS])
+    auth = make_auth(monkeypatch, epic)
+    run_flow(auth)
+    # Solving the challenge lets Epic carry on by itself: no second password submit.
+    assert epic.actions == ["email", "password", "captcha"]
+
+
+def test_second_round_after_wrong_answer(monkeypatch):
+    epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.FAILURE, ChallengeSignal.SUCCESS])
+    auth = make_auth(monkeypatch, epic)
+    monkeypatch.setattr(auth_mod, "CAPTCHA_RETRY_PAUSE", 0)
+    run_flow(auth)
+    assert epic.actions == ["email", "captcha", "captcha", "password"]
+
+
+def test_captcha_not_solved(monkeypatch):
+    epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.FAILURE] * 5)
+    auth = make_auth(monkeypatch, epic)
+    monkeypatch.setattr(auth_mod, "CAPTCHA_RETRY_PAUSE", 0)
+    with pytest.raises(LoginFailure) as info:
+        run_flow(auth)
+    failure = info.value
+    assert epic.actions.count("captcha") == 3
+    assert failure.reason == LoginReason.CAPTCHA and failure.retryable is False
+    assert failure.message == (
+        "капча не решена за 3 попытки: hCaptcha не принял ответ Gemini (неверный ответ)"
+    )
+    assert "password" not in epic.actions
+
+
+def test_captcha_not_solved_names_busy_gemini(monkeypatch):
+    epic = FakeEpic(captcha_at="email", answers=[ChallengeSignal.EXECUTION_TIMEOUT] * 5)
+    auth = make_auth(monkeypatch, epic)
+    monkeypatch.setattr(auth_mod, "CAPTCHA_RETRY_PAUSE", 0)
+    watch = GeminiErrorWatch()
+    watch.feed("Retry request (2/3) - Exception: 503 UNAVAILABLE. high demand")
+    with pytest.raises(LoginFailure) as info:
+        run_flow(auth, watch)
+    assert info.value.reason == LoginReason.GEMINI_BUSY
+    assert info.value.message.startswith("капча не решена за 3 попытки: сервер Gemini перегружен")
+
+
+def test_rejected_key_stops_at_once(monkeypatch):
+    epic = FakeEpic(captcha_at="email")
+    auth = make_auth(monkeypatch, epic)
+    watch = GeminiErrorWatch()
+    watch.feed("400 INVALID_ARGUMENT. API key not valid.")
+    with pytest.raises(LoginFailure) as info:
+        run_flow(auth, watch)
+    assert info.value.reason == LoginReason.GEMINI_ERROR
+    assert "captcha" not in epic.actions
+
+
+def test_page_that_never_loads_times_out(monkeypatch):
+    epic = FakeEpic(stuck=True)
+    auth = make_auth(monkeypatch, epic)
+    with pytest.raises(LoginFailure) as info:
+        run_flow(auth)
+    assert info.value.reason == LoginReason.UNKNOWN
+    assert "не отвечает" in info.value.message and epic.actions == []
+
+
+def test_flow_deadline(monkeypatch):
+    # The e-mail form keeps coming back (Epic ignores the submit): the flow gives up
+    # instead of typing forever.
+    epic = FakeEpic()
+    auth = make_auth(monkeypatch, epic)
+
+    async def ignored():
+        epic.actions.append("email")
+
+    auth._submit_email = ignored
+    monkeypatch.setattr(auth_mod, "RESUBMIT_AFTER", 0)
+    monkeypatch.setattr(auth_mod, "LOGIN_BASE_TIMEOUT", 0.3)
+    monkeypatch.setattr(FastConfig, "EXECUTION_TIMEOUT", 0)
+    monkeypatch.setattr(FastConfig, "RESPONSE_TIMEOUT", 0)
+    with pytest.raises(LoginFailure) as info:
+        run_flow(auth)
+    assert epic.actions.count("email") == auth_mod.MAX_SUBMITS
+    assert info.value.reason in (LoginReason.UNKNOWN, LoginReason.TIMEOUT)
+
+
+def test_detach_removes_solver_listener():
+    epic = FakeEpic()
+    rounds = CaptchaRounds(epic, FastConfig(), 3)
+    agent = FakeAgent(epic)
+    rounds.agent = agent
+    rounds.detach()
+    assert epic.listeners == [("response", agent._task_handler)]
+    assert rounds.agent is None
+
+
+def test_reset_solver_queues_keeps_newest_payload():
+    agent = FakeAgent(FakeEpic())
+    agent._captcha_response_queue.put_nowait("old pass")
+    for item in ("old", "older", "newest"):
+        agent._captcha_payload_queue.put_nowait(item)
+    assert reset_solver_queues(agent) == 3
+    assert agent._captcha_response_queue.empty()
+    assert agent._captcha_payload_queue.get_nowait() == "newest"
+
+
+@pytest.mark.parametrize(
+    "n, text", [(1, "1 попытку"), (2, "2 попытки"), (3, "3 попытки"), (5, "5 попыток")]
+)
+def test_plural_attempts(n, text):
+    assert plural_attempts(n) == text
+
+
+def test_browser_logs_are_cut():
+    err = (
+        "Page.evaluate: Target page, context or browser has been closed\n"
+        "Browser logs:\n\n<launching> /home/runner/.cache/camoufox/camoufox-bin -profile x\n"
+    )
+    assert strip_browser_logs(err) == (
+        "Page.evaluate: Target page, context or browser has been closed [browser log omitted]"
+    )
+    assert "Call log" not in strip_browser_logs("Timeout\nCall log:\n  - waiting for #sign-in")
+
+
+class SnapshotPage:
+    url = "https://www.epicgames.com/id/login?state=SECRETSTATE&lang=en-US"
+
+    def __init__(self):
+        self.main_frame = object()
+        self.frames = [self.main_frame]
+
+    async def screenshot(self, path, timeout=None):
+        with open(path, "wb") as f:
+            f.write(b"png")
+
+    async def content(self):
+        return (
+            "<html><body><h1>One more step</h1>"
+            '<input id="email" value="player.one@example.com">'
+            '<input id="password" type="password" value="pw-123456">'
+            "<script>var token='abc'</script>"
+            "<p>Signed in as player.one@example.com</p></body></html>"
+        )
+
+
+def test_failure_snapshot_is_sanitized(monkeypatch, tmp_path):
+    monkeypatch.setattr(auth_mod, "SCREENSHOTS_DIR", tmp_path)
+    page = SnapshotPage()
+    auth = EpicAuthorization(
+        page, EpicAccount(email="player.one@example.com", password="pw-123456")
+    )
+    asyncio.run(auth._save_snapshot("login-captcha"))
+    files = sorted(p.name.rsplit(".", 1)[1] for p in (tmp_path / "authorization").iterdir())
+    assert files == ["html", "png"]
+    html = next((tmp_path / "authorization").glob("*.html")).read_text("utf-8")
+    assert "One more step" in html
+    for leaked in ("player.one", "pw-123456", "SECRETSTATE", "token='abc'"):
+        assert leaked not in html, leaked
+
+
+def test_enable_thinking_gives_lite_a_thinking_level():
+    from google.genai import types
+    from hcaptcha_challenger.models import THINKING_LEVEL_MODELS
+    from hcaptcha_challenger.tools.internal.providers.gemini import GeminiProvider
+
+    from services.captcha import enable_thinking
+
+    before = list(THINKING_LEVEL_MODELS)
+    try:
+        added = enable_thinking(["gemini-3.5-flash-lite", "gemini-2.5-flash", None])
+        assert added == (["gemini-3.5-flash-lite"] if "gemini-3.5-flash-lite" not in before else [])
+        assert enable_thinking(["gemini-3.5-flash-lite"]) == []  # idempotent
+        config = types.GenerateContentConfig()
+        GeminiProvider(api_key="k", model="gemini-3.5-flash-lite")._set_thinking_config(config)
+        assert config.thinking_config.thinking_level == types.ThinkingLevel.HIGH
+    finally:
+        THINKING_LEVEL_MODELS[:] = before

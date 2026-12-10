@@ -9,14 +9,15 @@ import time
 from contextlib import suppress
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from hcaptcha_challenger.agent import AgentV
-from hcaptcha_challenger.models import ChallengeSignal
 from loguru import logger
 from playwright.async_api import Page, Response, expect
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from services import captcha
+from services.captcha import CaptchaRounds, challenge_visible
 from services.mfa import MfaError, fresh_totp_code, wait_for_mail_code
 from settings import SCREENSHOTS_DIR, EpicAccount, settings
 from utils import redact, short_error
@@ -31,10 +32,23 @@ URL_STORE_SIGNIN = "https://store.epicgames.com/login?lang=en-US&state=%2Fen-US%
 ACCOUNT_TILE = 'div[role="button"][data-account-id]'
 STORE_SSO_TIMEOUT = 40
 
-# AgentV retries a failed challenge recursively and without a bound when
-# RETRY_ON_FAILURE=true, so the login owns the outer limit.
-LOGIN_CAPTCHA_TIMEOUT = 240
-LOGIN_OUTCOME_TIMEOUT = LOGIN_CAPTCHA_TIMEOUT + 60
+# Epic may put a visible hCaptcha after the e-mail, after the password or after the 2FA code
+# (from datacenter addresses it does so right after the e-mail), so the sign-in is a loop over
+# page states rather than a fixed sequence of clicks.
+LOGIN_CAPTCHA_ROUNDS = 3
+LOGIN_POLL = 0.5
+# Nothing recognisable on the page for this long means Epic changed the page or hangs.
+LOGIN_IDLE_TIMEOUT = 60
+# The flow limit is this plus the captcha rounds' own budgets.
+LOGIN_BASE_TIMEOUT = 180
+# A form that is still there this long after I submitted it (and no captcha in between)
+# gets submitted again.
+RESUBMIT_AFTER = 20
+MAX_SUBMITS = 3
+CAPTCHA_GONE_AFTER = 4
+CAPTCHA_RETRY_PAUSE = 2
+SUCCESS_GRACE_PASSWORD = 3
+SUCCESS_GRACE_ANALYTICS = 5
 MFA_FORM_TIMEOUT = 30
 MFA_RESULT_TIMEOUT = 45
 MAX_LOGIN_ATTEMPTS = 2
@@ -127,19 +141,31 @@ RETRYABLE = {
 
 
 class LoginFailure(Exception):
-    def __init__(self, reason: LoginReason, detail: str = ""):
+    def __init__(
+        self,
+        reason: LoginReason,
+        detail: str = "",
+        *,
+        text: str | None = None,
+        retry: bool | None = None,
+    ):
         self.reason = reason
         self.detail = redact(detail)
+        # `text` replaces the stock wording when the detail already says it all.
+        self._text = redact(text) if text else None
+        self._retry = retry
         super().__init__(self.message)
 
     @property
     def message(self) -> str:
+        if self._text:
+            return self._text
         base = LOGIN_MESSAGES[self.reason]
         return f"{base}: {self.detail}" if self.detail else base
 
     @property
     def retryable(self) -> bool:
-        return self.reason in RETRYABLE
+        return self.reason in RETRYABLE if self._retry is None else self._retry
 
 
 def classify_login_error(code: str) -> LoginFailure | None:
@@ -213,6 +239,21 @@ class GeminiErrorWatch:
             return LoginFailure(LoginReason.GEMINI_QUOTA)
         return None
 
+    def reason(self) -> tuple[LoginReason, str] | None:
+        """What Gemini said while the solver worked, in a few words for the run report."""
+        if self.key_invalid:
+            return LoginReason.GEMINI_ERROR, "Gemini отклонил ключ GEMINI_API_KEY"
+        if self.model_missing:
+            return LoginReason.GEMINI_ERROR, f"модель {settings.GEMINI_MODEL} недоступна"
+        if self.quota_hits:
+            return LoginReason.GEMINI_QUOTA, "исчерпана квота Gemini (429)"
+        if self.busy_hits:
+            return (
+                LoginReason.GEMINI_BUSY,
+                "сервер Gemini перегружен (503), ключ не отклонён — попробуйте позже",
+            )
+        return None
+
     def final_failure(self) -> LoginFailure | None:
         """The reason for an unsolved captcha; a busy server is only an explanation, so the
         solver keeps retrying through it and I name it once the captcha has failed."""
@@ -265,6 +306,13 @@ class EpicAuthorization:
         self._login_error: dict | None = None
         self._mfa_accepted = False
         self._password_accepted = False
+        self._accepted_at: float | None = None
+        self._analytics_at: float | None = None
+        self._submits: dict[str, list[float]] = {}
+        self._captcha_finished_at = 0.0
+        self._captcha_hidden_at: float | None = None
+        self._captcha: CaptchaRounds | None = None
+        self._watch: GeminiErrorWatch | None = None
 
     async def _on_response_anything(self, r: Response):
         if r.request.method != "POST" or "talon" in r.url:
@@ -305,26 +353,49 @@ class EpicAuthorization:
                     await button.click(timeout=1000)
                     buttons.remove(selector)
 
-    async def _screenshot(self, tag: str) -> None:
-        # The account pages show name, e-mail and country; I never keep pictures of them.
-        if "/account" in self.page.url:
+    async def _save_snapshot(self, tag: str, keep_frames: bool = False) -> None:
+        """Screenshot plus cleaned markup of the page, for runs nobody watched (Actions).
+
+        The account pages show name, e-mail and country; I never keep anything of them.
+        The HTML goes through the claim flow's cleaner: scripts, form values, tokens in URLs
+        and e-mail addresses are gone, the layout and visible texts stay.
+        """
+        if "/account" in urlsplit(self.page.url).path:
             return
-        with suppress(Exception):
-            sr = SCREENSHOTS_DIR.joinpath("authorization")
-            sr.mkdir(parents=True, exist_ok=True)
-            await self.page.screenshot(path=sr.joinpath(f"{tag}-{int(time.time())}.png"))
+        from services.epic_games_service import sanitize_html, sanitize_text
+
+        try:
+            folder = SCREENSHOTS_DIR.joinpath("authorization")
+            folder.mkdir(parents=True, exist_ok=True)
+            base = folder.joinpath(f"{tag}-{int(time.time())}")
+            names = [self.account.email.partition("@")[0]]
+            with suppress(Exception):
+                await self.page.screenshot(path=f"{base}.png", timeout=15000)
+            parts = [sanitize_text(f"<!-- page: {self.page.url} -->", names)]
+            with suppress(Exception):
+                html = await asyncio.wait_for(self.page.content(), timeout=10)
+                parts.append(sanitize_html(html, names))
+            for i, frame in enumerate(list(self.page.frames)):
+                if frame is self.page.main_frame:
+                    continue
+                parts.append(sanitize_text(f"<!-- frame {i}: {frame.url} -->", names))
+                # hCaptcha frames are a large static bundle; the task text is all I need.
+                if "hcaptcha" in (frame.url or "") and not keep_frames:
+                    continue
+                with suppress(Exception):
+                    html = await asyncio.wait_for(frame.content(), timeout=5)
+                    parts.append(sanitize_html(html, names))
+            Path(f"{base}.html").write_text("\n".join(parts), encoding="utf-8")
+            logger.debug(f"Saved sign-in snapshot {base.name}.png/.html")
+        except Exception as err:
+            logger.debug(f"Cannot save sign-in snapshot: {short_error(err)}")
+
+    async def _screenshot(self, tag: str) -> None:
+        await self._save_snapshot(tag)
 
     async def _save_mfa_snapshot(self, tag: str) -> None:
         """Keep the 2FA form markup so a changed layout can be fixed without a live account."""
-        with suppress(Exception):
-            sr = SCREENSHOTS_DIR.joinpath("authorization")
-            sr.mkdir(parents=True, exist_ok=True)
-            html = await self.page.evaluate("""() => {
-                    const el = document.querySelector('form') || document.body;
-                    return location.href.split('?')[0] + '\\n' + el.outerHTML;
-                }""")
-            sr.joinpath(f"{tag}-{int(time.time())}.html").write_text(redact(html), "utf-8")
-            await self._screenshot(tag)
+        await self._save_snapshot(tag)
 
     async def _first_visible(self, selectors, timeout: float = 0.3):
         for selector in selectors:
@@ -339,57 +410,160 @@ class EpicAuthorization:
             return True
         return await self._first_visible(MFA_INPUT_SELECTORS[:2]) is not None
 
-    async def _await_outcome(self, captcha: asyncio.Task, watch: GeminiErrorWatch) -> str:
-        """Wait until the sign-in form resolves: "success", "mfa" or a LoginFailure."""
-        deadline = time.monotonic() + LOGIN_OUTCOME_TIMEOUT
-        captcha_done_at: float | None = None
-        success_seen_at: float | None = None
-        accepted_at: float | None = None
-        while True:
-            if self._login_error:
-                failure = classify_login_error(str(self._login_error.get("errorCode")))
-                if failure is None:
-                    return "mfa"
-                raise failure
-            if await self._mfa_form_visible():
-                return "mfa"
-            if login_page_left(self.page.url):
+    async def _editable(self, selector: str) -> bool:
+        loc = self.page.locator(selector).first
+        with suppress(Exception):
+            return await loc.is_visible() and await loc.is_editable()
+        return False
+
+    async def _login_state(self) -> str:
+        """What the sign-in page wants from me right now.
+
+        "error", "captcha", "mfa", "success", "password", "email" or "loading".
+        """
+        if self._login_error:
+            return "error"
+        if await challenge_visible(self.page):
+            return "captcha"
+        if await self._mfa_form_visible():
+            return "mfa"
+        if login_page_left(self.page.url):
+            return "success"
+        now = time.monotonic()
+        if self._password_accepted:
+            # A plain 200 from /id/api/login means no 2FA step follows (that one answers
+            # 403 with an errorCode); the redirect may still be on its way.
+            self._accepted_at = self._accepted_at or now
+            if now - self._accepted_at > SUCCESS_GRACE_PASSWORD:
+                logger.debug(f"Password accepted; page is at {url_for_log(self.page.url)}")
                 return "success"
-            if self._password_accepted:
-                # A plain 200 from /id/api/login means no 2FA step follows (that one
-                # answers 403 with an errorCode); the redirect may still be on its way.
-                accepted_at = accepted_at or time.monotonic()
-                if time.monotonic() - accepted_at > 3:
-                    logger.debug(f"Password accepted; page is at {url_for_log(self.page.url)}")
-                    return "success"
-            if not self._is_login_success_signal.empty():
-                # The analytics call can land just before Epic asks for a 2FA code, so
-                # I give the 2FA step a few seconds to show up before trusting it.
-                success_seen_at = success_seen_at or time.monotonic()
-                if time.monotonic() - success_seen_at > 5:
-                    return "success"
+        if not self._is_login_success_signal.empty():
+            # The analytics call can land just before Epic asks for a 2FA code, so I give
+            # the 2FA step a few seconds to show up before trusting it.
+            self._analytics_at = self._analytics_at or now
+            if now - self._analytics_at > SUCCESS_GRACE_ANALYTICS:
+                return "success"
+        if await self._editable("#password"):
+            return "password"
+        if await self._editable("#email"):
+            return "email"
+        return "loading"
 
-            if early := watch.failure():
-                if early.reason != LoginReason.GEMINI_QUOTA or watch.quota_hits >= 3:
-                    raise early
+    def _may_submit(self, form: str) -> bool:
+        sent = self._submits.get(form, [])
+        if not sent:
+            return True
+        now = time.monotonic()
+        quiet_since = max(sent[-1], self._captcha_finished_at)
+        return len(sent) < MAX_SUBMITS and now - quiet_since > RESUBMIT_AFTER
 
-            if captcha.done():
-                captcha_done_at = captcha_done_at or time.monotonic()
-                signal = None if captcha.cancelled() or captcha.exception() else captcha.result()
-                # Give Epic a moment to react before I call an unsolved challenge a failure.
-                if signal != ChallengeSignal.SUCCESS and time.monotonic() - captcha_done_at > 15:
-                    logger.debug(f"Captcha unsolved; page is at {url_for_log(self.page.url)}")
-                    if isinstance(captcha.exception(), asyncio.TimeoutError):
-                        raise watch.final_failure() or LoginFailure(
-                            LoginReason.CAPTCHA, f"решатель не уложился в {LOGIN_CAPTCHA_TIMEOUT} с"
-                        )
-                    raise watch.final_failure() or LoginFailure(LoginReason.CAPTCHA)
+    async def _submit_email(self) -> None:
+        field = self.page.locator("#email").first
+        await field.clear()
+        await field.type(self.account.email)
+        await self.page.click("#continue", timeout=10000)
 
-            if time.monotonic() > deadline:
+    async def _submit_password(self) -> None:
+        field = self.page.locator("#password").first
+        await field.clear()
+        await field.type(self.account.password.get_secret_value())
+        await self.page.click("#sign-in", timeout=10000)
+
+    async def _past_captcha(self) -> bool:
+        if self._login_error or login_page_left(self.page.url):
+            return True
+        if await self._mfa_form_visible():
+            return True
+        if await challenge_visible(self.page):
+            self._captcha_hidden_at = None
+            return False
+        # The frame can blink between two tasks of one challenge; gone means gone for a while.
+        now = time.monotonic()
+        self._captcha_hidden_at = self._captcha_hidden_at or now
+        return now - self._captcha_hidden_at > CAPTCHA_GONE_AFTER
+
+    def _captcha_failure(self, watch: GeminiErrorWatch) -> LoginFailure:
+        said = watch.reason()
+        reason, why = said if said else (LoginReason.CAPTCHA, None)
+        # Every round already took minutes; another whole sign-in would not fit the account's
+        # time limit and would hit the same check again.
+        return LoginFailure(reason, text=self._captcha.failure_text(why), retry=False)
+
+    async def _solve_visible_captcha(self, watch: GeminiErrorWatch) -> None:
+        if early := watch.failure():
+            # A rejected key or a missing model will not get better with another round.
+            if early.reason == LoginReason.GEMINI_ERROR or watch.quota_hits >= 3:
+                raise early
+        if self._captcha.exhausted:
+            raise self._captcha_failure(watch)
+        await self._save_snapshot(f"captcha{self._captcha.rounds + 1}", keep_frames=True)
+        self._captcha_hidden_at = None
+        outcome = await self._captcha.solve(moved_on=self._past_captcha)
+        self._captcha_finished_at = time.monotonic()
+        if outcome not in (captcha.SOLVED, captcha.GONE):
+            # hCaptcha needs a moment to put up the next challenge after a wrong answer.
+            await asyncio.sleep(CAPTCHA_RETRY_PAUSE)
+
+    async def _sign_in_flow(self, watch: GeminiErrorWatch) -> None:
+        limit = LOGIN_BASE_TIMEOUT + self._captcha.max_rounds * self._captcha.round_budget
+        deadline = time.monotonic() + limit
+        last_state, changed_at = None, time.monotonic()
+        submitted_at = datetime.now(timezone.utc)
+        mfa_done = False
+
+        while True:
+            state = await self._login_state()
+            now = time.monotonic()
+            if state != last_state:
+                logger.debug(f"Sign-in state: {state} ({url_for_log(self.page.url)})")
+                last_state, changed_at = state, now
+
+            if state == "success":
+                return
+            if state == "error":
+                code = str(self._login_error.get("errorCode"))
+                failure = classify_login_error(code)
+                if failure is not None:
+                    raise failure
+                if mfa_done:
+                    raise LoginFailure(LoginReason.MFA_FAILED, f"Epic не принял код ({code})")
+                await self._complete_mfa(submitted_at)
+                mfa_done = True
+            elif state == "captcha":
+                await self._solve_visible_captcha(watch)
+                deadline = max(deadline, time.monotonic() + LOGIN_IDLE_TIMEOUT)
+                changed_at = time.monotonic()
+            elif state == "mfa" and not mfa_done:
+                await self._complete_mfa(submitted_at)
+                mfa_done = True
+            elif state == "password" and self._may_submit("password"):
+                submitted_at = datetime.now(timezone.utc)
+                self._submits.setdefault("password", []).append(now)
+                await self._submit_password()
+            elif state == "email" and self._may_submit("email"):
+                self._submits.setdefault("email", []).append(now)
+                await self._submit_email()
+            elif (
+                state in ("email", "password") and len(self._submits.get(state, [])) >= MAX_SUBMITS
+            ):
+                if now - self._submits[state][-1] > RESUBMIT_AFTER:
+                    raise LoginFailure(
+                        LoginReason.UNKNOWN,
+                        f"Epic снова показывает форму ({state}) после {MAX_SUBMITS} отправок",
+                    )
+
+            now = time.monotonic()
+            if now > deadline:
                 raise watch.final_failure() or LoginFailure(
-                    LoginReason.TIMEOUT, f"нет ответа Epic за {LOGIN_OUTCOME_TIMEOUT} с"
+                    LoginReason.TIMEOUT, f"вход не завершился за {int(limit)} с (шаг: {state})"
                 )
-            await asyncio.sleep(0.5)
+            if state == "loading" and now - changed_at > LOGIN_IDLE_TIMEOUT:
+                raise LoginFailure(
+                    LoginReason.UNKNOWN,
+                    f"страница входа Epic не отвечает {LOGIN_IDLE_TIMEOUT} с "
+                    f"({url_for_log(self.page.url)})",
+                )
+            await asyncio.sleep(LOGIN_POLL)
 
     def _mfa_hint(self) -> str | None:
         meta = (self._login_error or {}).get("metadata") or {}
@@ -425,6 +599,13 @@ class EpicAuthorization:
         deadline = time.monotonic() + MFA_RESULT_TIMEOUT
         accepted_at: float | None = None
         while time.monotonic() < deadline:
+            if self._captcha is not None and await challenge_visible(self.page):
+                try:
+                    await self._solve_visible_captcha(self._watch or GeminiErrorWatch())
+                except LoginFailure as failure:
+                    return failure
+                deadline = time.monotonic() + MFA_RESULT_TIMEOUT
+                continue
             if self._login_error:
                 code = str(self._login_error.get("errorCode"))
                 return classify_login_error(code) or LoginFailure(
@@ -501,64 +682,45 @@ class EpicAuthorization:
                 continue
             raise failure
 
-    async def _login(self) -> None:
+    def _reset_attempt(self) -> None:
         self._login_error = None
         self._password_accepted = False
+        self._accepted_at = None
+        self._analytics_at = None
+        self._submits = {}
+        self._captcha_finished_at = 0.0
         while not self._is_login_success_signal.empty():
             self._is_login_success_signal.get_nowait()
 
-        agent = AgentV(page=self.page, agent_config=settings)
+    async def _login(self) -> None:
+        self._reset_attempt()
+        self._captcha = CaptchaRounds(self.page, settings, LOGIN_CAPTCHA_ROUNDS)
         logger.debug(f"Login with email {self.account.masked_email}")
 
-        captcha: asyncio.Task | None = None
         with GeminiErrorWatch() as watch:
+            self._watch = watch
             try:
+                # The solver has to hear getcaptcha before any challenge opens.
+                self._captcha.attach()
                 await self.page.goto(URL_LOGIN_POINT, wait_until="domcontentloaded")
-
-                email_input = self.page.locator("#email")
-                await email_input.wait_for(state="visible", timeout=30000)
-                await email_input.clear()
-                await email_input.type(self.account.email)
-                await self.page.click("#continue")
-
-                password_input = self.page.locator("#password")
-                await password_input.wait_for(state="visible", timeout=30000)
-                await password_input.clear()
-                await password_input.type(self.account.password.get_secret_value())
-
-                submitted_at = datetime.now(timezone.utc)
-                # Submitting arms the hCaptcha listener, which the agent then solves
-                await self.page.click("#sign-in")
-                captcha = asyncio.create_task(
-                    asyncio.wait_for(agent.wait_for_challenge(), LOGIN_CAPTCHA_TIMEOUT)
-                )
-
-                outcome = await self._await_outcome(captcha, watch)
-                if outcome == "mfa":
-                    if not captcha.done():
-                        captcha.cancel()
-                    await self._complete_mfa(submitted_at)
+                await self._sign_in_flow(watch)
             except LoginFailure as failure:
-                await self._screenshot(f"login-{failure.reason.value}")
+                await self._save_snapshot(f"login-{failure.reason.value}")
                 raise
             except asyncio.CancelledError:
                 raise
             except Exception as err:
-                await self._screenshot("login-error")
-                logger.debug(f"Login crashed: {short_error(err)}")
+                await self._save_snapshot("login-error")
+                first = short_error(err, 160).splitlines()[0]
+                logger.debug(f"Login crashed: {first}")
                 if isinstance(err, PlaywrightTimeoutError):
-                    detail = "страница входа Epic не загрузилась или изменилась"
+                    detail = f"страница Epic не ответила вовремя ({first})"
                 else:
-                    detail = short_error(err, 160).splitlines()[0]
+                    detail = first
                 raise LoginFailure(LoginReason.UNKNOWN, detail) from None
             finally:
-                if captcha and not captcha.done():
-                    captcha.cancel()
-                if captcha:
-                    # The solver often crashes when Epic shows no challenge at all; I only
-                    # collect its outcome so asyncio does not print it as unhandled.
-                    with suppress(BaseException):
-                        await captcha
+                self._captcha.detach()
+                self._watch = None
 
         logger.success("Login success")
         try:

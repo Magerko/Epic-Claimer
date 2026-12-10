@@ -95,8 +95,17 @@ def redact(text) -> str:
     return text
 
 
+_BROWSER_LOGS = re.compile(r"\n\s*(?:Browser logs:|Call log:)[\s\S]*")
+
+
+def strip_browser_logs(text: str) -> str:
+    """Playwright appends the whole browser stderr (paths, profile, pids) or a call log to
+    its errors; I keep the error itself."""
+    return _BROWSER_LOGS.sub(" [browser log omitted]", text)
+
+
 def short_error(err: BaseException, limit: int = 300) -> str:
-    text = redact(f"{type(err).__name__}: {err}".strip())
+    text = redact(strip_browser_logs(f"{type(err).__name__}: {err}".strip()))
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
@@ -108,6 +117,8 @@ def _scrub_record(record) -> None:
         tb = "".join(traceback.format_exception(exc.type, exc.value, exc.traceback))
         message = f"{message}\n{tb.rstrip()}"
         record["exception"] = None
+    if record["level"].no >= logging.WARNING:
+        message = strip_browser_logs(message)
     record["message"] = redact(message)
 
 

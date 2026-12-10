@@ -106,6 +106,8 @@ jobs:
           MAIL_IMAP_HOST: ${{ secrets.MAIL_IMAP_HOST }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Запись видео включается переменной репозитория RECORD_VIDEO=true (вкладка Variables).
+          RECORD_VIDEO: ${{ vars.RECORD_VIDEO }}
           ENABLE_APSCHEDULER: "false"
           # Окружение уже собрано командой uv sync; повторно не синхронизировать.
           UV_NO_SYNC: "1"
@@ -332,6 +334,7 @@ jobs:
           path: |
             ${{ env.SRC_DIR }}/app/volumes/logs/
             ${{ env.SRC_DIR }}/app/volumes/screenshots/
+            ${{ env.SRC_DIR }}/app/volumes/record/
           retention-days: 7
           if-no-files-found: ignore
 

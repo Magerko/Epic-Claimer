@@ -465,6 +465,10 @@ async def run_all_accounts(headless: bool | None = None) -> RunReport:
             AccountReport(email=a.masked_email, login_error=reason) for a in s.accounts
         ]
     else:
+        from services.captcha import enable_thinking
+
+        # The claim flow builds its own solver, so the switch is made once for the whole run.
+        enable_thinking(s.gemini_models)
         total = len(s.accounts)
         for idx, account in enumerate(s.accounts, start=1):
             logger.info(f"[{idx}/{total}] {account.masked_email}")
@@ -825,6 +829,9 @@ async def run_check() -> int:
     if not key:
         line(False, "GEMINI_API_KEY не задан — https://aistudio.google.com/app/apikey")
     else:
+        from services.captcha import enable_thinking
+
+        enable_thinking(s.gemini_models)
         for model in s.gemini_models:
             ok, detail = await check_gemini_model(key, model)
             line("warn" if ok is None else ok, f"Gemini {model}: {detail}")
