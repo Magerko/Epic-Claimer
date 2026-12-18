@@ -710,3 +710,69 @@ def test_browser_launch_timeout_is_readable(monkeypatch):
     with pytest.raises(deploy.BrowserProblem) as info:
         asyncio.run(scenario())
     assert "не запустился" in str(info.value)
+
+
+def test_account_time_limit_keeps_the_games_already_done(make_settings, monkeypatch):
+    import services.epic_authorization_service as auth_mod
+    from models import ClaimResult, ClaimStatus, PromotionGame
+    from services import epic_games_service as svc
+
+    s = make_settings(EPIC_EMAIL="a@x.com", EPIC_PASSWORD="pw")
+    monkeypatch.setattr(
+        settings_module, "settings", s.model_copy(update={"TASK_TIMEOUT_SECONDS": 0.5})
+    )
+    games = [
+        PromotionGame(title="Done Game", url="https://store.epicgames.com/en-US/p/done-game"),
+        PromotionGame(title="Slow Game", url="https://store.epicgames.com/en-US/p/slow-game"),
+    ]
+
+    class Context:
+        pages = [object()]
+
+        async def new_page(self):
+            return object()
+
+    class Session:
+        def __init__(self, options):
+            pass
+
+        async def __aenter__(self):
+            return Context()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class SignedIn:
+        def __init__(self, page, account):
+            self.failure = None
+
+        async def invoke(self):
+            return True
+
+    class Agent(svc.EpicAgent):
+        async def _ensure_logged_in(self):
+            return None
+
+        async def _claim_one(self, promo):
+            if "slow" in promo.url:
+                await asyncio.sleep(30)
+            return ClaimResult(
+                title=promo.title, url=promo.url, status=ClaimStatus.CLAIMED, detail="ok"
+            )
+
+    async def promotions():
+        return games
+
+    monkeypatch.setattr(deploy, "browser_options", lambda *a, **kw: {})
+    monkeypatch.setattr(deploy, "BrowserSession", Session)
+    monkeypatch.setattr(auth_mod, "EpicAuthorization", SignedIn)
+    monkeypatch.setattr(svc, "EpicAgent", Agent)
+    monkeypatch.setattr(svc, "get_promotions", promotions)
+
+    report = asyncio.run(deploy.process_account(s.accounts[0], headless=True))
+    assert report.logged_in
+    done, cut = report.results
+    assert (done.title, done.status) == ("Done Game", ClaimStatus.CLAIMED)
+    assert (cut.title, cut.status) == ("Slow Game", ClaimStatus.FAILED)
+    assert "TASK_TIMEOUT_SECONDS" in cut.detail
+    assert "превышено время" in report.error

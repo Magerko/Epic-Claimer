@@ -24,6 +24,11 @@ from settings import SCREENSHOTS_DIR, EpicAccount, settings
 from utils import command_hint, redact, short_error
 
 URL_CLAIM = "https://store.epicgames.com/en-US/free-games"
+# The store runs two apps. /free-games is the old one: it renews its own token with a cookie
+# that lives a year and says "signed in" long after the account session (about 8 h) is gone.
+# The home and product pages are the new one, which signs in through the account session, so
+# a guest there is a guest at checkout too (probed 2026-12-18 on a week-old profile).
+URL_SESSION_CHECK = "https://store.epicgames.com/en-US/"
 URL_LOGIN_POINT = (
     "https://www.epicgames.com/account/personal?lang=en-US&productName=egs&sessionInvalidated=true"
 )
@@ -32,6 +37,10 @@ URL_LOGIN_POINT = (
 URL_STORE_SIGNIN = "https://store.epicgames.com/login?lang=en-US&state=%2Fen-US%2Ffree-games"
 ACCOUNT_TILE = 'div[role="button"][data-account-id]'
 STORE_SSO_TIMEOUT = 40
+TILE_CLICKS = 3
+TILE_RECLICK_AFTER = 8
+# With the account session alive Epic opens the account page instead of the sign-in form.
+ACCOUNT_PAGE_GRACE = 10
 
 # Epic may show hCaptcha after the e-mail, the password or the 2FA code (from datacenter
 # addresses, right after the e-mail), so I loop over page states instead of fixed clicks.
@@ -350,6 +359,13 @@ def login_page_left(url: str) -> bool:
     return not parts.path.startswith("/id/") and parts.path != "/id"
 
 
+def on_account_page(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.hostname in ("www.epicgames.com", "accounts.epicgames.com") and (
+        parts.path.startswith("/account/")
+    )
+
+
 async def read_login_state(page: Page, timeout: float = 20) -> str | None:
     """isloggedin of the store header: "true", "false" or None when the header is missing."""
     nav = page.locator("egs-navigation").first
@@ -365,6 +381,12 @@ async def read_login_state(page: Page, timeout: float = 20) -> str | None:
         await asyncio.sleep(0.5)
 
 
+async def store_logged_in(page: Page) -> bool:
+    """True when the store app that runs the checkout sees a signed-in user."""
+    await page.goto(URL_SESSION_CHECK, wait_until="domcontentloaded")
+    return await read_login_state(page) == "true"
+
+
 class EpicAuthorization:
 
     def __init__(self, page: Page, account: EpicAccount):
@@ -374,6 +396,7 @@ class EpicAuthorization:
 
         self._is_login_success_signal: asyncio.Queue = asyncio.Queue()
         self._is_refresh_csrf_signal: asyncio.Queue = asyncio.Queue()
+        self._session_was_alive = False
         self._login_error: dict | None = None
         self._mfa_accepted = False
         self._password_accepted = False
@@ -789,6 +812,17 @@ class EpicAuthorization:
                 raise LoginFailure(
                     LoginReason.TIMEOUT, f"вход не завершился за {int(limit)} с (шаг: {state})"
                 )
+            if (
+                state == "loading"
+                and now - changed_at > ACCOUNT_PAGE_GRACE
+                and on_account_page(self.page.url)
+                and not self._is_refresh_csrf_signal.empty()
+            ):
+                # The sign-in itself starts on an account page, so the time alone proves
+                # nothing; the page refreshing its CSRF token does need a live session.
+                logger.debug("Epic shows the account page of a live session, no form")
+                self._session_was_alive = True
+                return
             if state == "loading" and now - changed_at > LOGIN_IDLE_TIMEOUT:
                 raise LoginFailure(
                     LoginReason.UNKNOWN,
@@ -935,8 +969,11 @@ class EpicAuthorization:
         self._problem_kind = ""
         self._banner = None
         self._captcha_finished_at = 0.0
+        self._session_was_alive = False
         while not self._is_login_success_signal.empty():
             self._is_login_success_signal.get_nowait()
+        while not self._is_refresh_csrf_signal.empty():
+            self._is_refresh_csrf_signal.get_nowait()
 
     async def _login(self) -> None:
         self._reset_attempt()
@@ -971,6 +1008,9 @@ class EpicAuthorization:
                 # A sign-in that worked (or was cancelled) leaves nothing on disk.
                 self._finish_snapshots(failed=False)
 
+        if self._session_was_alive:
+            logger.info("The Epic account session is alive; nothing to type in")
+            return
         logger.success("Login success")
         try:
             await asyncio.wait_for(self._dismiss_post_login_prompts(), timeout=60)
@@ -979,8 +1019,7 @@ class EpicAuthorization:
             logger.debug(f"Post-login prompts not fully dismissed: {short_error(err)}")
 
     async def is_logged_in(self) -> bool:
-        await self.page.goto(URL_CLAIM, wait_until="domcontentloaded")
-        return await read_login_state(self.page) == "true"
+        return await store_logged_in(self.page)
 
     async def sync_store_session(self) -> bool:
         """Carry a live epicgames.com session over to the store without typing anything.
@@ -989,18 +1028,22 @@ class EpicAuthorization:
         """
         try:
             await self.page.goto(URL_STORE_SIGNIN, wait_until="domcontentloaded")
-            clicked = False
+            clicks, clicked_at = 0, 0.0
             deadline = time.monotonic() + STORE_SSO_TIMEOUT
             while time.monotonic() < deadline:
                 url = self.page.url
                 if "store.epicgames.com" in url and "/login" not in url:
                     break
-                if "/id/login/switch-account" in url and not clicked:
-                    tile = self.page.locator(ACCOUNT_TILE).first
-                    with suppress(Exception):
-                        await tile.wait_for(state="visible", timeout=5000)
-                        await tile.click()
-                        clicked = True
+                if "/id/login/switch-account" in url:
+                    # In one Actions run the picker stayed up after the click, so I click
+                    # again instead of waiting out the whole timeout.
+                    if clicks < TILE_CLICKS and time.monotonic() - clicked_at > TILE_RECLICK_AFTER:
+                        tile = self.page.locator(ACCOUNT_TILE).first
+                        with suppress(Exception):
+                            await tile.wait_for(state="visible", timeout=5000)
+                            await tile.click()
+                            clicks, clicked_at = clicks + 1, time.monotonic()
+                            logger.debug(f"Store SSO: picked the saved account ({clicks})")
                 elif await self._first_visible(("#email", "#password")):
                     logger.debug("Store SSO needs a full sign-in")
                     return False
@@ -1017,6 +1060,12 @@ class EpicAuthorization:
         if await self.is_logged_in():
             logger.success("Epic Games is already logged in")
             return True
+        logger.info("The store shows a guest; signing it in again")
+        return await self.restore_session()
+
+    async def restore_session(self) -> bool:
+        """Sign the store in again: through the account session if it lives, else in full."""
+        self.failure = None
         if await self.sync_store_session():
             logger.success("Store session restored from the Epic account session")
             return True

@@ -605,3 +605,37 @@ def test_enable_thinking_gives_lite_a_thinking_level():
         assert config.thinking_config.thinking_level == types.ThinkingLevel.HIGH
     finally:
         THINKING_LEVEL_MODELS[:] = before
+
+
+def test_account_page_without_a_form_ends_the_sign_in(monkeypatch):
+    # Reported from Actions: with the account session still alive Epic opened the account
+    # page instead of the form, and the flow gave up "page not responding" after 60 s.
+    epic = FakeEpic(stuck=True)
+    epic.url = "https://accounts.epicgames.com/account/personal?lang=en-US&sessionInvalidated=true"
+    auth = make_auth(monkeypatch, epic)
+    monkeypatch.setattr(auth_mod, "ACCOUNT_PAGE_GRACE", 0.05, raising=False)
+    monkeypatch.setattr(auth_mod, "LOGIN_IDLE_TIMEOUT", 0.3)
+    # The account page confirms a live session by refreshing its CSRF token.
+    auth._is_refresh_csrf_signal.put_nowait({"success": True})
+    run_flow(auth)
+    assert epic.actions == []
+
+
+def test_slow_account_page_without_a_session_is_not_a_sign_in(monkeypatch):
+    # The sign-in starts on this very address; a slow redirect to the form (or Cloudflare's
+    # "Just a moment") must not be taken for a live session.
+    epic = FakeEpic(stuck=True)
+    epic.url = auth_mod.URL_LOGIN_POINT
+    auth = make_auth(monkeypatch, epic)
+    monkeypatch.setattr(auth_mod, "ACCOUNT_PAGE_GRACE", 0.05, raising=False)
+    monkeypatch.setattr(auth_mod, "LOGIN_IDLE_TIMEOUT", 0.3)
+    with pytest.raises(LoginFailure, match="не отвечает"):
+        run_flow(auth)
+
+
+def test_sign_in_page_that_never_loads_still_times_out(monkeypatch):
+    epic = FakeEpic(stuck=True)
+    auth = make_auth(monkeypatch, epic)
+    monkeypatch.setattr(auth_mod, "ACCOUNT_PAGE_GRACE", 0.05, raising=False)
+    with pytest.raises(LoginFailure, match="не отвечает"):
+        run_flow(auth)

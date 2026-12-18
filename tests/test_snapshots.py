@@ -181,3 +181,27 @@ def test_flag_writes_raw_snapshots_immediately_with_warning(claim_dir, sample, m
 
     agent._finish_snapshots("game", ClaimStatus.CLAIMED)
     assert written(claim_dir) == files
+
+
+def test_account_picker_identity_is_masked():
+    # The picker after "Get" names the saved account; such snapshots end up in Issues.
+    picker = Path(__file__).parent / "fixtures" / "epic_pages" / "login_account_picker.html"
+    html = picker.read_text("utf-8")
+    assert "Player One" in html and "player@example.com" in html
+    clean = svc.sanitize_html(html)
+    assert "0123456789abcdef0123456789abcdef" not in clean
+    assert "Player One" not in clean
+    # Even the usual p***r@ mask gives away the first and last letters of a real address.
+    assert "@example.com" not in clean
+    assert "data-account-id" in clean and 'role="button"' in clean
+
+
+def test_name_inside_an_address_does_not_break_the_email_mask():
+    text = svc.sanitize_text("signed in as pavel.ivanov1990@example.com (Ivanov)", ["Ivanov"])
+    assert "pavel" not in text and "1990" not in text and "Ivanov" not in text
+    assert "@example.com" in text
+
+
+def test_name_that_is_a_whole_address_is_hidden_completely():
+    text = svc.sanitize_text("tile: player@example.com", ["player@example.com"])
+    assert "player" not in text and "example.com" not in text

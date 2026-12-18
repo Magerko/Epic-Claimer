@@ -572,6 +572,8 @@ async def _process_account(
     from services.epic_authorization_service import EpicAuthorization, GeminiErrorWatch
     from services.epic_games_service import EpicAgent
 
+    # process_account starts the account's timer right before calling me.
+    deadline = asyncio.get_running_loop().time() + _settings().TASK_TIMEOUT_SECONDS
     proxy = _settings().proxy_for(account)
     if proxy:
         logger.debug(f"Routing {account.masked_email} through proxy {proxy['server']}")
@@ -586,10 +588,18 @@ async def _process_account(
             return
         report.logged_in = True
 
+        async def relogin() -> str | None:
+            if await auth.restore_session():
+                return None
+            return auth.failure.message if auth.failure else "вход не удался"
+
         game_page = await context.new_page()
+        agent = EpicAgent(game_page, relogin=relogin, deadline=deadline)
         try:
             with GeminiErrorWatch() as watch:
-                report.results = list(await EpicAgent(game_page).collect_epic_games() or [])
+                # The agent fills report.results game by game, so the account's time limit
+                # cuts off only the games still in progress.
+                await agent.collect_epic_games(report.results)
         except NotLoggedInError:
             report.logged_in = False
             report.login_error = "магазин Epic не видит сессию после входа"
@@ -840,11 +850,7 @@ def has_display() -> bool:
 
 
 async def manual_login(email_filter: str | None) -> int:
-    from services.epic_authorization_service import (
-        URL_CLAIM,
-        read_login_state,
-        wait_for_manual_login,
-    )
+    from services.epic_authorization_service import store_logged_in, wait_for_manual_login
 
     s = _settings()
     accounts = s.accounts
@@ -872,8 +878,7 @@ async def manual_login(email_filter: str | None) -> int:
         try:
             async with BrowserSession(browser_options(account, headless=False)) as context:
                 page = context.pages[0] if context.pages else await context.new_page()
-                await page.goto(URL_CLAIM, wait_until="domcontentloaded")
-                if await read_login_state(page) == "true":
+                if await store_logged_in(page):
                     print(f"✅ {who}: уже выполнен вход, ничего делать не нужно")
                     continue
                 print(

@@ -4,21 +4,23 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from datetime import UTC, datetime
 from enum import Enum
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, NamedTuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from hcaptcha_challenger.agent import AgentV
 from hcaptcha_challenger.models import ChallengeSignal
 from loguru import logger
-from playwright.async_api import Locator, Page, Response, TimeoutError
+from playwright.async_api import Locator, Page, Response
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from models import ClaimResult, ClaimStatus, NotLoggedInError, PromotionGame
+from models import ClaimResult, ClaimStatus, PromotionGame
 from settings import RUNTIME_DIR, SCREENSHOTS_DIR, settings
 from utils import mask_email, redact, register_secret
 
@@ -46,11 +48,35 @@ CTA_FALLBACK_TEXT = re.compile(
 CTA_TIMEOUT = 30.0
 CHECKOUT_READY_TIMEOUT = 60.0
 ORDER_RESULT_TIMEOUT = 60.0
+# Failed rounds in a row. Epic can ask once after "Get" and again after the order (Actions,
+# 2026-12-17: the third round after Get was solved, and the one after the order was never
+# tried because three rounds were already spent), so a solved round starts the count over.
 CAPTCHA_MAX_ROUNDS = 3
+CAPTCHA_ROUND_CEILING = 6
 CAPTCHA_BUDGET_SLACK = 10.0
 VERIFY_ATTEMPTS_AFTER_SUCCESS = 3
 VERIFY_RETRY_DELAY = 5.0
 POLL_INTERVAL = 1.0
+# Seconds of the account's TASK_TIMEOUT_SECONDS a second attempt at a game needs to be worth
+# starting (a claim through three captcha rounds takes about three minutes), and the part
+# kept back for the report.
+RETRY_MIN_SECONDS = 180.0
+RETRY_MARGIN = 20.0
+MAX_RELOGINS = 1
+CLOUDFLARE_WAIT = 15.0
+
+NO_CONFIRM_DETAIL = "Не появилась кнопка подтверждения заказа"
+NO_RESULT_DETAIL = "Epic не подтвердил заказ"
+CAPTCHA_DETAIL = "Не удалось пройти капчу"
+CLOUDFLARE_DETAIL = (
+    "Epic показал проверку Cloudflare («Verify you are human») — страница игры не открылась"
+)
+GUEST_DETAIL = "Вход не удержался: магазин снова показывает гостя"
+RELOGIN_FAILED_DETAIL = "Магазин показывает гостя, а повторный вход не удался: {}"
+RETRY_FAILED_NOTE = " (повторная попытка в этом прогоне тоже не удалась)"
+RETRY_CUT_NOTE = " (на повторную попытку не хватило времени TASK_TIMEOUT_SECONDS)"
+NOT_REACHED_DETAIL = "Не обработана: закончилось время на аккаунт (TASK_TIMEOUT_SECONDS)"
+CLAIMED_DETAIL = "Добавлена в библиотеку"
 
 # Copied from vogler/free-games-claimer: the store sets this cookie once the age gate is passed.
 AGE_GATE_COOKIE = {
@@ -102,6 +128,13 @@ SEL_NOT_FOUND = "h1:has-text('Page Not Found')"
 AGE_GATE_DATE = (("Month", "01"), ("Day", "01"), ("Year", "1990"))
 AGE_GATE_SETTLE_MS = 3000
 SEL_FREE_NOW_CARD = 'a:has(span:text-is("Free Now"))'
+# Cloudflare's "One more step" page that Epic puts in front of a product page for datacenter
+# addresses (Actions, 2026-12-16): HTTP 403, a Turnstile checkbox, no store markup at all.
+SEL_CLOUDFLARE = (
+    ".cf_challenge_container, input[name='cf-turnstile-response'], "
+    "iframe[src*='challenges.cloudflare.com']"
+)
+SEL_TURNSTILE_INPUT = "input[name='cf-turnstile-response']"
 
 _SLUG_RE = re.compile(r"[\w.~-]+(?:/[\w.~-]+)*")
 
@@ -344,6 +377,25 @@ class _Checkout(NamedTuple):
     status: ClaimStatus | None
     detail: str = ""
     saw_success: bool = False
+    temporary: bool = False
+
+
+class StoreGuest(Exception):
+    """The store treats the browser as a guest: only a new sign-in helps, not more clicks."""
+
+
+_STORE_SIGN_IN_PATH = re.compile(r"^(?:/[a-z]{2}(?:-[A-Z]{2})?)?/login(?:/|$)")
+
+
+def is_sign_in_url(url: str) -> bool:
+    """Epic's sign-in and account-picker pages (and the store's own /login hop)."""
+    parts = urlsplit(url or "")
+    host = parts.hostname or ""
+    if host == "store.epicgames.com":
+        return bool(_STORE_SIGN_IN_PATH.match(parts.path))
+    if host != "epicgames.com" and not host.endswith(".epicgames.com"):
+        return False
+    return parts.path.startswith("/id/") and not parts.path.startswith("/id/api/")
 
 
 def _captcha_config():
@@ -360,11 +412,14 @@ _TAG = re.compile(r"<[a-zA-Z][^<>]*>")
 _ATTR = re.compile(r"""\s([^\s=/>"']+)\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)""")
 _SECRET_ATTR_NAME = re.compile(r"token|secret|session|nonce|csrf|auth|password|key", re.I)
 _SECRET_URL_PARAM = re.compile(
-    r"([?&#;][\w.-]*(?:token|session|code|key|ticket|auth|sid|state|signature|nonce|email)"
+    # "chl" covers Cloudflare's __cf_chl_*_tk challenge tokens.
+    r"([?&#;][\w.-]*(?:token|session|code|key|ticket|auth|sid|state|signature|nonce|email|chl)"
     r"[\w.-]*=)[^&#\"'\s<>]*",
     re.IGNORECASE,
 )
 _EMAIL = re.compile(r"[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_HEX_ID = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{32}(?![0-9a-fA-F])")
+_VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "wbr"}
 
 
 def debug_snapshots_enabled() -> bool:
@@ -372,13 +427,57 @@ def debug_snapshots_enabled() -> bool:
 
 
 def sanitize_text(text: str, names: Iterable[str] = ()) -> str:
-    """Mask tokens in URLs, e-mail addresses, registered secrets and the account names."""
+    """Mask the account names, tokens in URLs, e-mail addresses, registered secrets and
+    Epic's 32-hex ids (account, purchase)."""
+    known = sorted({n for n in names if n and len(n) >= 3}, key=len, reverse=True)
+    text = redact(text)
+    # A name that is a whole e-mail goes before the e-mail mask, which would only half hide it;
+    # plain names go after it, or a name inside an address would break the address apart.
+    for name in (n for n in known if "@" in n):
+        text = re.sub(re.escape(name), "***", text, flags=re.IGNORECASE)
     text = _SECRET_URL_PARAM.sub(r"\1***", text)
     text = _EMAIL.sub(lambda m: mask_email(m.group(0)), text)
-    text = redact(text)
-    for name in sorted({n for n in names if n and len(n) >= 3}, key=len, reverse=True):
+    for name in (n for n in known if "@" not in n):
         text = re.sub(re.escape(name), "***", text, flags=re.IGNORECASE)
-    return text
+    return _HEX_ID.sub("<id>", text)
+
+
+class _AccountTiles(HTMLParser):
+    """Labels and text inside Epic's saved-account tiles: the picker that "Get" opens for a
+    guest shows the display name and the e-mail there, before I could learn the name."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.found: set[str] = set()
+        self._depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if self._depth:
+            self._depth += tag not in _VOID_TAGS
+        elif "data-account-id" in attrs:
+            self._depth = 1
+        else:
+            return
+        for key in ("aria-label", "title", "alt"):
+            if value := (attrs.get(key) or "").strip():
+                self.found.add(value)
+
+    def handle_endtag(self, tag):
+        if self._depth and tag not in _VOID_TAGS:
+            self._depth -= 1
+
+    def handle_data(self, data):
+        if self._depth and data.strip():
+            self.found.add(data.strip())
+
+
+def _account_tile_texts(html: str) -> set[str]:
+    parser = _AccountTiles()
+    with suppress(Exception):
+        parser.feed(html)
+        parser.close()
+    return parser.found
 
 
 def _clean_tag(tag: str) -> str:
@@ -404,6 +503,7 @@ def _clean_tag(tag: str) -> str:
 
 def sanitize_html(html: str, names: Iterable[str] = ()) -> str:
     """HTML that is safe to keep: markup and visible text stay, scripts, state and values go."""
+    names = {*names, *_account_tile_texts(html)}
     html = _DROP_BLOCKS.sub(lambda m: f"<{m.group(1)}></{m.group(1)}>", html)
     # A snapshot can cut a script short; then everything after its opening tag is script.
     opened = list(_OPEN_BLOCK.finditer(html))
@@ -448,11 +548,26 @@ def _slug_of(url: str) -> str:
 
 class EpicAgent:
 
-    def __init__(self, page: Page, *, debug_snapshots: bool | None = None):
+    def __init__(
+        self,
+        page: Page,
+        *,
+        debug_snapshots: bool | None = None,
+        relogin: Callable[[], Awaitable[str | None]] | None = None,
+        deadline: float | None = None,
+    ):
+        """`relogin` signs the store in again and returns None or the reason it could not;
+        `deadline` is the event loop time by which the account must be done."""
         self.page = page
         if debug_snapshots is None:
             debug_snapshots = debug_snapshots_enabled()
         self._debug_snapshots = debug_snapshots
+        self._relogin = relogin
+        self._relogins = 0
+        self._relogin_failure: str | None = None
+        self._deadline = deadline
+        self._temporary = False
+        self._order_sent = False
         self._trace: list[str] = []
         self._dumped: set[str] = set()
         self._pending: list[_Snapshot] = []
@@ -464,7 +579,12 @@ class EpicAgent:
                 "(account name, e-mail, purchase tokens) - do not share them, turn it off after use"
             )
 
-    async def collect_epic_games(self) -> list[ClaimResult]:
+    async def collect_epic_games(
+        self, results: list[ClaimResult] | None = None
+    ) -> list[ClaimResult]:
+        """Claim every free game. Results go into `results` as each game ends, so the caller
+        keeps them even if the account's time limit cuts the run short."""
+        results = [] if results is None else results
         await self._ensure_logged_in()
 
         promotions = await get_promotions()
@@ -474,46 +594,112 @@ class EpicAgent:
         promotions = _dedupe(promotions)
         if not promotions:
             logger.info("No free games right now")
-            return []
+            return results
 
         with suppress(Exception):
             await self.page.context.add_cookies([AGE_GATE_COOKIE])
 
-        results: list[ClaimResult] = []
-        for promo in promotions:
-            logger.debug(f"Claiming {promo.title} - {promo.url}")
-            try:
-                result = await self._claim_one(promo)
-            except Exception as err:
-                logger.exception(f"Unexpected error while claiming {promo.url}: {err!r}")
-                await self._dump(_slug_of(promo.url), "exception")
-                result = ClaimResult(
-                    title=promo.title,
-                    url=promo.url,
-                    status=ClaimStatus.FAILED,
-                    detail=f"Непредвиденная ошибка: {_short(err)}",
-                )
-            self._finish_snapshots(_slug_of(promo.url), result.status)
-            logger.info(f"{result.status.value}: {result.title} {result.detail}".rstrip())
-            results.append(result)
+        base = len(results)
+        results.extend(
+            self._result(p, p.url, ClaimStatus.FAILED, NOT_REACHED_DETAIL) for p in promotions
+        )
+        temporary, ordered = [], []
+        for i, promo in enumerate(promotions):
+            results[base + i] = await self._claim_guarded(promo)
+            temporary.append(self._temporary)
+            ordered.append(self._order_sent)
+
+        for i, promo in enumerate(promotions):
+            if results[base + i].status is ClaimStatus.FAILED and temporary[i]:
+                results[base + i] = await self._second_attempt(promo, results[base + i], ordered[i])
         return results
 
-    async def _ensure_logged_in(self):
-        await self.page.goto(URL_CLAIM, wait_until="domcontentloaded")
-        nav = self.page.locator("egs-navigation").first
-        try:
-            await nav.wait_for(state="attached", timeout=30000)
-        except TimeoutError:
-            raise NotLoggedInError("egs-navigation did not appear on the free-games page") from None
+    def _time_left(self) -> float | None:
+        if self._deadline is None:
+            return None
+        return self._deadline - asyncio.get_running_loop().time()
 
-        state = None
-        for _ in range(20):
-            state = await nav.get_attribute("isloggedin")
-            if state == "true":
-                await self._remember_account_name(nav)
-                return
-            await asyncio.sleep(0.5)
-        raise NotLoggedInError(f"Epic session is not available (isloggedin={state!r})")
+    async def _second_attempt(
+        self, promo: PromotionGame, first: ClaimResult, ordered: bool
+    ) -> ClaimResult:
+        """One more go at a game that failed for a reason that may pass (a captcha, a missing
+        button, Cloudflare), if the account's time limit leaves room for a whole claim."""
+        left = self._time_left()
+        if left is not None and left < RETRY_MIN_SECONDS:
+            logger.info(f"No time to retry {promo.title}: {int(left)} s left")
+            return first
+        logger.info(f"Second attempt at {promo.title} after: {first.detail}")
+        try:
+            # asyncio raises the built-in TimeoutError, not Playwright's of the same name.
+            async with asyncio.timeout(None if left is None else left - RETRY_MARGIN):
+                second = await self._claim_guarded(promo)
+        except TimeoutError:
+            logger.warning(f"Second attempt at {promo.title} ran out of time")
+            return first.model_copy(update={"detail": first.detail + RETRY_CUT_NOTE})
+        if second.status is ClaimStatus.OWNED and ordered:
+            # The first attempt's order went through; the library only showed it later.
+            return second.model_copy(
+                update={"status": ClaimStatus.CLAIMED, "detail": CLAIMED_DETAIL}
+            )
+        if second.status is ClaimStatus.FAILED and self._temporary:
+            second = second.model_copy(update={"detail": second.detail + RETRY_FAILED_NOTE})
+        return second
+
+    async def _claim_guarded(self, promo: PromotionGame) -> ClaimResult:
+        """Claim one game; a guest store gets one new sign-in and the game is tried again."""
+        slug = _slug_of(promo.url)
+        logger.debug(f"Claiming {promo.title} - {promo.url}")
+        while True:
+            self._temporary = self._order_sent = False
+            try:
+                result = await self._claim_one(promo)
+            except StoreGuest as guest:
+                result = await self._after_guest(promo, slug, str(guest))
+                if result is None:
+                    continue
+            except Exception as err:
+                logger.exception(f"Unexpected error while claiming {promo.url}: {err!r}")
+                await self._dump(slug, "exception")
+                self._temporary = True
+                result = self._result(
+                    promo, promo.url, ClaimStatus.FAILED, f"Непредвиденная ошибка: {_short(err)}"
+                )
+            self._finish_snapshots(slug, result.status)
+            logger.info(f"{result.status.value}: {result.title} {result.detail}".rstrip())
+            return result
+
+    async def _after_guest(self, promo: PromotionGame, slug: str, where: str) -> ClaimResult | None:
+        """None once the store is signed in again, else the final result for the game."""
+        self._step(f"the store shows a guest ({where})")
+        await self._dump(slug, "guest")
+        if self._relogin is None or self._relogins >= MAX_RELOGINS:
+            detail = self._relogin_failure or GUEST_DETAIL
+            return self._result(promo, promo.url, ClaimStatus.FAILED, detail)
+        self._relogins += 1
+        logger.warning(f"The store shows a guest ({where}); signing in again")
+        try:
+            reason = await self._relogin()
+        except Exception as err:
+            logger.warning(f"New sign-in crashed: {_short(err)}")
+            reason = f"сбой при входе ({_short(err)})"
+        if reason is not None:
+            self._relogin_failure = RELOGIN_FAILED_DETAIL.format(reason)
+            return self._result(promo, promo.url, ClaimStatus.FAILED, self._relogin_failure)
+        logger.info(f"Store session is back; claiming {promo.title} again")
+        return None
+
+    async def _ensure_logged_in(self):
+        # The sign-in was checked on the store app that runs the checkout. The old free-games
+        # page still carries the display name in its header, which I mask in snapshots.
+        with suppress(Exception):
+            await self.page.goto(URL_CLAIM, wait_until="domcontentloaded")
+            nav = self.page.locator("egs-navigation").first
+            await nav.wait_for(state="attached", timeout=30000)
+            for _ in range(20):
+                if await nav.get_attribute("isloggedin") == "true":
+                    await self._remember_account_name(nav)
+                    return
+                await asyncio.sleep(0.5)
 
     async def _remember_account_name(self, nav: Locator):
         # The store header carries the display name; I mask it in snapshots and logs.
@@ -528,7 +714,7 @@ class EpicAgent:
             if not self.page.url.startswith(URL_CLAIM):
                 await self.page.goto(URL_CLAIM, wait_until="domcontentloaded")
             cards = self.page.locator(SEL_FREE_NOW_CARD)
-            with suppress(TimeoutError):
+            with suppress(PlaywrightTimeoutError):
                 await cards.last.wait_for(timeout=20000)
             found = []
             for card in await cards.all():
@@ -558,6 +744,11 @@ class EpicAgent:
             return self._result(
                 promo, promo.url, ClaimStatus.FAILED, "Страница товара не найдена (404)"
             )
+        if await self._behind_cloudflare():
+            await self._dump(slug, "cloudflare")
+            return self._temporary_failure(promo, url, CLOUDFLARE_DETAIL)
+        if await self._store_guest():
+            raise StoreGuest("product page")
 
         cta, text = await self._read_cta()
         state = classify_cta(text)
@@ -576,7 +767,7 @@ class EpicAgent:
             return self._result(promo, url, ClaimStatus.SKIPPED, detail)
         if state is CtaState.MISSING:
             await self._dump(slug, "no-cta")
-            return self._result(promo, url, ClaimStatus.FAILED, "На странице нет кнопки «Get»")
+            return self._temporary_failure(promo, url, "На странице нет кнопки «Get»")
         if state is CtaState.UNKNOWN:
             await self._dump(slug, "unknown-cta")
             detail = f"Непонятное состояние кнопки: «{text}»"
@@ -588,9 +779,11 @@ class EpicAgent:
 
         attempts = VERIFY_ATTEMPTS_AFTER_SUCCESS if checkout.saw_success else 1
         if await self._verify_in_library(url, attempts):
-            return self._result(promo, url, ClaimStatus.CLAIMED, "Добавлена в библиотеку")
+            return self._result(promo, url, ClaimStatus.CLAIMED, CLAIMED_DETAIL)
 
         await self._dump(slug, "verify")
+        self._temporary = checkout.temporary or not checkout.detail
+        self._order_sent = checkout.saw_success or checkout.detail == NO_RESULT_DETAIL
         detail = checkout.detail or "Заказ отправлен, но игра не появилась в библиотеке"
         return self._result(promo, url, ClaimStatus.FAILED, detail)
 
@@ -598,15 +791,84 @@ class EpicAgent:
     def _result(promo: PromotionGame, url: str, status: ClaimStatus, detail: str) -> ClaimResult:
         return ClaimResult(title=promo.title, url=url, status=status, detail=detail)
 
+    def _temporary_failure(self, promo: PromotionGame, url: str, detail: str) -> ClaimResult:
+        self._temporary = True
+        return self._result(promo, url, ClaimStatus.FAILED, detail)
+
+    async def _store_guest(self) -> bool:
+        """The product page runs in the store app that does the checkout, so its header tells
+        the truth about the session (the free-games page does not)."""
+        if is_sign_in_url(self.page.url):
+            return True
+        with suppress(Exception):
+            nav = self.page.locator("egs-navigation").first
+            return await nav.get_attribute("isloggedin", timeout=5000) == "false"
+        return False
+
+    async def _behind_cloudflare(self) -> bool:
+        with suppress(Exception):
+            return await self.page.locator(SEL_CLOUDFLARE).count() > 0
+        return False
+
+    async def _cloudflare_gone(self, seconds: float) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + seconds
+        while loop.time() < deadline:
+            if not await self._behind_cloudflare():
+                self._step("Cloudflare check passed")
+                return True
+            await asyncio.sleep(POLL_INTERVAL)
+        return False
+
+    async def _pass_cloudflare(self) -> bool:
+        """Get past Cloudflare's check the simple ways: it often lets the browser through on
+        its own; else one click on the Turnstile box, then one reload."""
+        if not await self._behind_cloudflare():
+            return True
+        self._step("Cloudflare check on the page")
+        if await self._cloudflare_gone(CLOUDFLARE_WAIT):
+            return True
+        await self._click_turnstile()
+        if await self._cloudflare_gone(CLOUDFLARE_WAIT):
+            return True
+        with suppress(Exception):
+            await self.page.reload(wait_until="domcontentloaded")
+            self._step("Cloudflare: reloaded the page")
+        return await self._cloudflare_gone(CLOUDFLARE_WAIT)
+
+    async def _click_turnstile(self) -> None:
+        # The checkbox is drawn inside Cloudflare's frame, out of reach of selectors (the saved
+        # page shows no markup for it), so I click where it sits: the widget's left edge.
+        box = None
+        with suppress(Exception):
+            for frame in list(self.page.frames):
+                if "challenges.cloudflare.com" in (frame.url or ""):
+                    box = await (await frame.frame_element()).bounding_box()
+                    break
+            if box is None:
+                # The widget is drawn in the element that also holds its hidden answer field.
+                host = self.page.locator(SEL_TURNSTILE_INPUT).first.locator("xpath=..")
+                box = await host.bounding_box(timeout=2000)
+        if not box or box["width"] < 30 or box["height"] < 30:
+            self._step("Cloudflare: no checkbox to click")
+            return
+        with suppress(Exception):
+            await self.page.mouse.click(box["x"] + 30, box["y"] + box["height"] / 2)
+            self._step("Cloudflare: clicked the checkbox")
+
     async def _open_product(self, url: str) -> str | None:
         for candidate in (url, alternate_product_url(url)):
             if not candidate:
                 continue
             resp = await self.page.goto(candidate, wait_until="domcontentloaded")
             status = resp.status if resp else None
-            self._step(f"goto {candidate} -> HTTP {status} ({self.page.url})")
+            landed = _SECRET_URL_PARAM.sub(r"\1***", self.page.url)
+            self._step(f"goto {candidate} -> HTTP {status} ({landed})")
             if status == 404:
                 continue
+            # Neither page has a product on it; the caller says which one it was.
+            if not await self._pass_cloudflare() or is_sign_in_url(self.page.url):
+                return candidate
             await self._pass_age_gate()
             # A missing /bundles/ page answers 200 and only says so in the heading.
             if await self.page.locator(SEL_NOT_FOUND).filter(visible=True).count():
@@ -626,11 +888,11 @@ class EpicAgent:
         anchor = page.locator(
             f"{CTA_SELECTOR}, {SEL_AGE_SELECT}, {SEL_AGE_COMBO.format('Month')}, {SEL_NOT_FOUND}"
         )
-        with suppress(TimeoutError):
+        with suppress(PlaywrightTimeoutError):
             await anchor.filter(visible=True).first.wait_for(state="visible", timeout=20000)
         # The server renders the product with its buy button and the client swaps in the age
         # form a moment later, so a visible button right after load proves nothing.
-        with suppress(TimeoutError):
+        with suppress(PlaywrightTimeoutError):
             await page.wait_for_load_state("load", timeout=15000)
         await page.wait_for_timeout(AGE_GATE_SETTLE_MS)
         if await page.locator(SEL_NOT_FOUND).filter(visible=True).count():
@@ -728,16 +990,23 @@ class EpicAgent:
         order_clock: float | None = None
         last_order_click = 0.0
         clicks = {"order": 0, "continue": 0, "yes": 0, "license": 0, "eu": 0}
-        captcha_rounds = 0
+        captcha_rounds = captcha_failures = 0
 
         while True:
+            # "Get" sends a guest to the sign-in form or the account picker; their buttons
+            # (also labelled "Continue") must never be clicked from here (server, 2026-12-18).
+            if is_sign_in_url(self.page.url):
+                where = urlsplit(self.page.url)
+                self._step(f"sign-in page after Get: {where.hostname}{where.path}")
+                await self._dump(slug, "sign-in")
+                raise StoreGuest("sign-in page after Get")
             now = loop.time()
             if order_clock is None and now - started > CHECKOUT_READY_TIMEOUT:
                 await self._dump(slug, "no-confirm")
-                return _Checkout(None, "Не появилась кнопка подтверждения заказа")
+                return _Checkout(None, NO_CONFIRM_DETAIL, temporary=True)
             if order_clock is not None and now - order_clock > ORDER_RESULT_TIMEOUT:
                 await self._dump(slug, "no-result")
-                return _Checkout(None, "Epic не подтвердил заказ")
+                return _Checkout(None, NO_RESULT_DETAIL, temporary=True)
 
             if await self._order_succeeded(order_placed=order_clock is not None):
                 self._step("order success marker")
@@ -758,13 +1027,18 @@ class EpicAgent:
                 captcha_rounds += 1
                 self._step(f"captcha visible (round {captcha_rounds})")
                 await self._dump(slug, f"captcha{captcha_rounds}")
-                if agent is None or captcha_rounds > CAPTCHA_MAX_ROUNDS:
+                if (
+                    agent is None
+                    or captcha_failures >= CAPTCHA_MAX_ROUNDS
+                    or captcha_rounds > CAPTCHA_ROUND_CEILING
+                ):
                     await self._dump(slug, "captcha")
-                    return _Checkout(ClaimStatus.FAILED, "Не удалось пройти капчу")
+                    return _Checkout(ClaimStatus.FAILED, CAPTCHA_DETAIL, temporary=True)
                 outcome = await self._solve_captcha(agent)
                 self._step(f"captcha round {captcha_rounds}: {outcome}")
                 if outcome == "success":
                     return _Checkout(None, saw_success=True)
+                captcha_failures = 0 if outcome == "solved" else captcha_failures + 1
                 order_clock = loop.time()
                 continue
 
@@ -898,6 +1172,8 @@ class EpicAgent:
 
     async def _visible_in_frames(self, selector: str) -> Locator | None:
         for frame in list(self.page.frames):
+            if is_sign_in_url(frame.url):
+                continue
             with suppress(Exception):
                 match = frame.locator(selector).filter(visible=True).first
                 if await match.count():
@@ -906,7 +1182,7 @@ class EpicAgent:
 
     async def _click_visible(self, selector: str, label: str, enabled: bool = False) -> bool:
         loc = await self._visible_in_frames(selector)
-        if loc is None:
+        if loc is None or is_sign_in_url(self.page.url):
             return False
         with suppress(Exception):
             if enabled and not await loc.is_enabled():
